@@ -6,23 +6,40 @@ local M = {}
 
 M.TAG = "nightlink_puppet"
 M.CANDIDATES = {
-    -- Non-story combat NPCs so CP2077 does NOT lock the player's trigger ("NoShootingAtFriendly")
+    -- Verified non-story combat NPCs so CP2077 does NOT lock the player's trigger ("NoShootingAtFriendly").
+    -- resolveRecord() validates every candidate via TweakDB:GetRecord() so an invalid ID is never spawned.
     F = {
-        "Character.afterlife_merc_netrunner_wa",
-        "Character.tyger_claws_grunt1_ranged1_lexington_wa",
+        "Character.afterlife_merc_netrunner_w_hard",
+        "Character.afterlife_merc_solo_w_hard",
+        "Character.mox_elite2_fmelee2_katana_wa",
+        "Character.mox_grunt1_ranged1_lexington_wa",
+        "Character.tyger_claws_gangster1_ranged1_lexington_wa",
+        "Character.tyger_claws_gangster1_ranged1_saratoga_wa",
+        "Character.militech_ranger1_ranged1_saratoga_wa",
+        "Character.valentinos_grunt1_ranged1_nue_wa",
+        "Character.maelstrom_grunt1_ranged1_lexington_wa",
+        "Character.scavenger_grunt1_ranged1_lexington_wa",
+        "Character.sixth_street_grunt1_ranged1_lexington_wa",
+        "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
     },
     M = {
         "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
-        "Character.tyger_claws_grunt1_ranged1_lexington_ma",
+        "Character.afterlife_merc_solo_m_hard",
+        "Character.afterlife_merc_netrunner_m_hard",
+        "Character.militech_ranger1_ranged1_saratoga_ma",
+        "Character.valentinos_grunt1_ranged1_nue_ma",
+        "Character.mox_grunt1_ranged1_lexington_ma",
+        "Character.maelstrom_grunt1_ranged1_lexington_ma",
+        "Character.scavenger_grunt1_ranged1_lexington_ma",
     },
 }
 
 M.PRESETS = {
-    { label = "Afterlife Netrunner", F = "Character.afterlife_merc_netrunner_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
-    { label = "Tyger Claws Merc", F = "Character.tyger_claws_grunt1_ranged1_lexington_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
+    { label = "Afterlife Netrunner", F = "Character.afterlife_merc_netrunner_w_hard", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
+    { label = "Tyger Claws Merc", F = "Character.tyger_claws_gangster1_ranged1_lexington_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
     { label = "Militech Soldier", F = "Character.militech_ranger1_ranged1_saratoga_wa", M = "Character.militech_ranger1_ranged1_saratoga_ma" },
     { label = "Mox Guard", F = "Character.mox_elite2_fmelee2_katana_wa", M = "Character.mox_grunt1_ranged1_lexington_ma" },
-    { label = "Arasaka Agent", F = "Character.arasaka_agent_ranged1_yukimura_wa", M = "Character.arasaka_agent_ranged1_yukimura_ma" },
+    { label = "Valentinos Solo", F = "Character.valentinos_grunt1_ranged1_nue_wa", M = "Character.valentinos_grunt1_ranged1_nue_ma" },
 }
 
 M.pvpMode = false
