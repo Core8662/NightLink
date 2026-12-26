@@ -3,6 +3,9 @@ build/
 dist/
 *.dll
 *.exe
+!launcher/NightLink_Installer.exe
+!relay/nightlink_relay.exe
+!mod/red4ext/plugins/NightLink/NightLink.dll
 *.lib
 *.exp
 *.obj
