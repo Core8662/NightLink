@@ -334,7 +334,7 @@ end
 local function drawUI()
     if not ui.open then return end
     ImGui.SetNextWindowSize(500, 640, ImGuiCond.FirstUseEver)
-    if not ImGui.Begin("NightLink Co-op v1.2.0") then ImGui.End() return end
+    if not ImGui.Begin("NightLink Co-op v1.2.1") then ImGui.End() return end
 
     parseStatus()
     if not nativeAvailable() then
@@ -621,7 +621,7 @@ registerForEvent("onInit", function()
         end
     end
     state.ready = true
-    print("[NightLink] v1.2.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    print("[NightLink] v1.2.1 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
 end)
 
 registerForEvent("onOverlayOpen", function() ui.open = true end)
@@ -671,11 +671,11 @@ registerForEvent("onUpdate", function(dt)
         while true do
             local nl = string.find(batch, "\n", start, true)
             if not nl then
-                local okH, errH = xpcall(function() sync.handleLine(string.sub(batch, start), pollCtx, state.clock) end, debug.traceback)
+                local okH, errH = pcall(sync.handleLine, string.sub(batch, start), pollCtx, state.clock)
                 if not okH then print("[NightLink] handleLine err: " .. tostring(errH)) end
                 break
             end
-            local okH, errH = xpcall(function() sync.handleLine(string.sub(batch, start, nl - 1), pollCtx, state.clock) end, debug.traceback)
+            local okH, errH = pcall(sync.handleLine, string.sub(batch, start, nl - 1), pollCtx, state.clock)
             if not okH then print("[NightLink] handleLine err: " .. tostring(errH)) end
             start = nl + 1
         end
