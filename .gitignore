@@ -1,0 +1,36 @@
+# Build artifacts & compiled binaries
+build/
+dist/
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.spec
+
+# Rust relay build cache
+relay/target/
+
+# Vendored third-party SDK (clone https://github.com/WopsS/RED4ext.SDK into plugin/vendor/RED4ext.SDK)
+plugin/vendor/
+
+# Local backups & installer caches
+backups/
+launcher/backups/
+launcher/cache/
+launcher/__pycache__/
+*.pyc
+
+# Runtime / debug logs & local configs
+*.log
+nightlink_debug.txt
+nightlink_anim_debug.txt
+nightlink_config.json
+nightlink_snapshot.txt
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

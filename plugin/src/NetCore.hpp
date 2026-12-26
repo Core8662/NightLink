@@ -1,0 +1,264 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace nightlink {
+
+inline constexpr uint8_t kMagic[4] = {'N', 'L', 'K', '1'};
+inline constexpr uint16_t kProtocolVersion = 4;
+inline constexpr uint16_t kDefaultPort = 27077;
+inline constexpr uint16_t kDefaultRelayPort = 27078;
+inline constexpr uint8_t kMaxPeers = 8; // Peer 0 = Host, Peers 1..7 = Clients
+inline constexpr size_t kMaxNameLen = 32;
+inline constexpr size_t kMaxRecordIdLen = 96;
+inline constexpr size_t kMaxRoomCodeLen = 16;
+inline constexpr size_t kMaxNpcBatch = 24;
+inline constexpr size_t kMaxEventKindLen = 24;
+inline constexpr size_t kMaxEventPayloadLen = 900;
+inline constexpr size_t kMaxPacketSize = 1400;
+
+enum class PacketType : uint8_t {
+    Hello = 1,
+    Welcome = 2,
+    Leave = 3,
+    Ping = 4,
+    Pong = 5,
+    State = 6,
+    Event = 7,
+    Ack = 8,
+    PeerJoin = 9,
+    PeerLeave = 10,
+    Vehicle = 11,
+    NpcBatch = 12,
+    RelayReg = 13,
+    Voice = 14,
+};
+
+enum class Role : uint8_t {
+    None = 0,
+    Host = 1,
+    Client = 2,
+};
+
+struct StateData {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float vz = 0.0f;
+    int32_t flags = 0; // bit 0: crouch, bit 1: inVehicle, bit 2: aiming, bit 3: weaponDrawn, bit 5: downed
+    float hp = 100.0f;
+};
+
+struct VehicleData {
+    std::string recordId;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float rx = 0.0f;
+    float ry = 0.0f;
+    float rz = 0.0f;
+    float rw = 1.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float vz = 0.0f;
+    int32_t flags = 0; // bit 0: active/inVehicle, bit 1: headlights, bit 2: horn, bit 3: destroyed
+};
+
+struct NpcSnapshot {
+    uint32_t netId = 0;
+    std::string recordId;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    uint8_t hpPct = 100;
+    uint8_t flags = 0; // bit 0: combat, bit 1: dead, bit 2: boss, bit 3: alerted
+};
+
+class NetCore {
+public:
+    NetCore();
+    ~NetCore();
+
+    NetCore(const NetCore&) = delete;
+    NetCore& operator=(const NetCore&) = delete;
+
+    std::string Host(uint16_t port, const std::string& playerName);
+    std::string Join(const std::string& ip, uint16_t port, const std::string& playerName);
+    std::string HostViaRelay(const std::string& relayIp, uint16_t relayPort,
+                             const std::string& roomCode, const std::string& playerName);
+    std::string JoinViaRelay(const std::string& relayIp, uint16_t relayPort,
+                             const std::string& roomCode, const std::string& playerName);
+    void Disconnect();
+
+    bool SendState(const StateData& state);
+    bool SendVehicle(const VehicleData& veh);
+    bool SendNpcBatch(const std::string& compactBatch);
+    bool SendVoice(const uint8_t* mulaw, size_t len);
+    bool SendEvent(const std::string& kind, const std::string& payload);
+
+    // Returns smoothly interpolated state from per-peer snapshot ring buffer:
+    //   "x|y|z|yaw|pitch|vx|vy|vz|flags|hp" (or "" if no samples)
+    std::string GetInterpolatedState(uint8_t peerId, uint32_t delayMs = 60) const;
+    void InjectStateSampleForTest(uint8_t peerId, uint64_t timeMs, const StateData& st);
+    std::string InterpolateAtForTest(uint8_t peerId, uint64_t targetMs) const;
+
+    void SetVoiceCallback(std::function<void(uint8_t peerId, const uint8_t* mulaw, size_t len)> cb);
+    uint64_t GetVoicePacketsReceived() const { return m_voiceRxCount.load(); }
+
+    // Drains up to maxMessages queued messages as newline-delimited pipe-separated lines:
+    //   J|peerId|name
+    //   L|peerId|reason
+    //   S|peerId|x|y|z|yaw|pitch|vx|vy|vz|flags|hp
+    //   V|peerId|recordId|x|y|z|rx|ry|rz|rw|vx|vy|vz|flags
+    //   N|ownerId|netId|recordId|x|y|z|yaw|hpPct|flags
+    //   E|peerId|kind|payload
+    std::string Poll(size_t maxMessages = 64);
+
+    // "role|connected|localId|peerCount|pingMs|lastError"
+    std::string GetStatus() const;
+
+    bool IsRunning() const { return m_running.load(); }
+
+private:
+    struct Endpoint {
+        uint32_t addr = 0;
+        uint16_t port = 0;
+        std::string Key() const;
+    };
+
+    struct PendingReliable {
+        uint32_t seq = 0;
+        uint8_t targetPeerId = 0;
+        Endpoint target;
+        std::vector<uint8_t> packet;
+        std::chrono::steady_clock::time_point lastSend;
+        uint32_t retries = 0;
+    };
+
+    struct PeerInfo {
+        uint8_t id = 0;
+        uint32_t token = 0;
+        std::string name;
+        Endpoint ep;
+        std::chrono::steady_clock::time_point lastRecv;
+        std::chrono::steady_clock::time_point lastPingSent;
+        uint32_t pingMs = 0;
+        uint32_t lastStateSeq = 0;
+        uint32_t lastVehicleSeq = 0;
+        uint32_t lastNpcSeq = 0;
+        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> seenReliable;
+    };
+
+    struct TimedState {
+        uint64_t recvMs = 0;
+        StateData st;
+    };
+
+    static constexpr size_t kInterpBufferSize = 16;
+    void PushStateSampleLocked(uint8_t peerId, uint64_t nowMs, const StateData& st);
+    std::string EvaluateInterpLocked(uint8_t peerId, uint64_t targetMs) const;
+    static float LerpAngleDeg(float a, float b, float t);
+    static std::string FormatInterpLine(const StateData& st);
+
+    std::string StartHostInternal(uint16_t port, bool useRelay, const std::string& relayIp,
+                                  uint16_t relayPort, const std::string& roomCode,
+                                  const std::string& playerName);
+    std::string StartClientInternal(const std::string& ip, uint16_t port, bool useRelay,
+                                    const std::string& roomCode, const std::string& playerName);
+
+    void WorkerLoop();
+    void ProcessIncoming();
+    void HandlePacket(const uint8_t* data, size_t len, const Endpoint& from);
+    void HandleHostPacket(PacketType type, uint32_t seq, uint8_t peerId,
+                          const uint8_t* payload, size_t payloadLen, const Endpoint& from);
+    void HandleClientPacket(PacketType type, uint32_t seq, uint8_t peerId,
+                            const uint8_t* payload, size_t payloadLen, const Endpoint& from);
+    void MaintainReliableAndPings();
+    void SendRelayReg(uint8_t roleByte);
+
+    void SendRaw(const std::vector<uint8_t>& pkt, const Endpoint& to);
+    void SendAck(uint32_t seq, uint8_t peerId, const Endpoint& to);
+    void QueueReliable(const Endpoint& to, uint8_t targetPeerId, PacketType type,
+                       uint8_t senderId, const std::vector<uint8_t>& payload);
+    void EnqueueInbound(const std::string& line);
+    void BroadcastToHostPeers(PacketType type, uint8_t senderId,
+                              const std::vector<uint8_t>& payload,
+                              bool reliable, uint8_t excludeId);
+    void SetError(const std::string& err);
+    void CloseSocketLocked();
+    static bool WinsockInit();
+    static bool ResolveIPv4(const std::string& ip, uint16_t port, Endpoint& out);
+    static uint32_t GenerateToken();
+    static std::string SanitizeField(const std::string& s, size_t maxLen);
+    static std::string SanitizeRoomCode(const std::string& s);
+    static std::vector<uint8_t> BuildPacket(PacketType type, uint32_t seq, uint8_t peerId,
+                                            const uint8_t* payload, size_t payloadLen);
+    static bool IsSeqNewer(uint32_t s, uint32_t last);
+    static std::string FormatStateLine(uint8_t peerId, const StateData& st);
+    static std::string FormatVehicleLine(uint8_t peerId, const VehicleData& vd);
+    static std::string FormatNpcLine(uint8_t ownerId, const NpcSnapshot& npc);
+    static std::vector<uint8_t> EncodeEventPayload(uint8_t originId, const std::string& kind,
+                                                   const std::string& payload);
+    static bool DecodeEventPayload(const uint8_t* data, size_t len, uint8_t& originId,
+                                   std::string& kind, std::string& payload);
+
+    std::atomic<bool> m_running{false};
+    std::atomic<bool> m_connected{false};
+    std::atomic<bool> m_useRelay{false};
+    std::atomic<Role> m_role{Role::None};
+    std::atomic<uint8_t> m_localId{0};
+    std::atomic<uint32_t> m_peerCount{0};
+    std::atomic<uint32_t> m_pingMs{0};
+    std::atomic<uint64_t> m_voiceRxCount{0};
+
+    std::mutex m_voiceCbMutex;
+    std::function<void(uint8_t peerId, const uint8_t* mulaw, size_t len)> m_voiceCb;
+
+    uintptr_t m_socket = ~uintptr_t(0);
+    std::mutex m_sockMutex;
+
+    std::thread m_worker;
+
+    mutable std::mutex m_stateMutex;
+    std::string m_localName;
+    std::string m_roomCode;
+    Endpoint m_hostEp;
+    Endpoint m_relayEp;
+    uint32_t m_clientToken = 0;
+    std::string m_lastError;
+    uint32_t m_nextStateSeq = 1;
+    uint32_t m_nextReliableSeq = 1;
+    uint8_t m_nextPeerId = 1;
+    std::chrono::steady_clock::time_point m_lastHelloSent{};
+    std::chrono::steady_clock::time_point m_lastRelayRegSent{};
+    std::chrono::steady_clock::time_point m_lastHostRecv{};
+    std::chrono::steady_clock::time_point m_lastPingSent{};
+    std::unordered_map<uint8_t, PeerInfo> m_peers;
+    std::unordered_map<std::string, uint8_t> m_epToPeer;
+    std::unordered_map<uint32_t, uint8_t> m_tokenToPeer;
+    std::vector<PendingReliable> m_pending;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_clientSeenReliable;
+    std::unordered_map<uint8_t, uint32_t> m_clientPeerStateSeq;
+    std::unordered_map<uint8_t, uint32_t> m_clientPeerVehicleSeq;
+    std::unordered_map<uint8_t, uint32_t> m_clientPeerNpcSeq;
+    std::unordered_map<uint8_t, std::deque<TimedState>> m_interpBuffers;
+
+    std::mutex m_inboundMutex;
+    std::deque<std::string> m_inbound;
+};
+
+} // namespace nightlink

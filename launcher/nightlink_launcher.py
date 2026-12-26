@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""NightLink Launcher & Dependency Installer (Cyberpunk 2077 Patch 2.51).
+
+Pure Python 3 stdlib (tkinter, urllib, zipfile, json, shutil, pathlib, threading).
+No external pip dependencies required.
+
+Usage:
+  python nightlink_launcher.py          # Launch GUI
+  python nightlink_launcher.py --check  # Read-only check of game dir & GitHub 2.51 releases
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
+if getattr(sys, "frozen", False):
+    _EXE_DIR = Path(sys.executable).resolve().parent
+    PROJECT_ROOT = _EXE_DIR.parent if (_EXE_DIR.parent / "mod").is_dir() else _EXE_DIR
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parent.parent
+MOD_DIR = PROJECT_ROOT / "mod"
+CACHE_DIR = PROJECT_ROOT / "launcher" / "cache"
+DOWNLOADS_DIR = Path.home() / "Downloads"
+BACKUP_ROOT = PROJECT_ROOT / "launcher" / "backups"
+
+USER_AGENT = "NightLink-Installer/1.0 (+https://github.com/nightlink)"
+
+
+@dataclass
+class Dependency:
+    key: str
+    name: str
+    repo: str
+    detect_rel: str
+    asset_regex: str
+    local_zip_glob: Optional[str] = None
+    pinned_tag: Optional[str] = None
+    installed_version: str = "Not found"
+    latest_version: str = "Unknown"
+    download_url: str = ""
+    local_zip: Optional[Path] = None
+    status: str = "Pending"
+
+
+DEPENDENCIES = [
+    Dependency(
+        key="red4ext",
+        name="RED4ext",
+        repo="WopsS/RED4ext",
+        detect_rel="red4ext/RED4ext.dll",
+        asset_regex=r"^RED4ext.*\.zip$",
+        local_zip_glob="RED4ext*.zip",
+    ),
+    Dependency(
+        key="redscript",
+        name="redscript",
+        repo="jac3km4/redscript",
+        detect_rel="engine/tools/scc.exe",
+        asset_regex=r"^redscript.*\.zip$",
+        local_zip_glob="redscript*.zip",
+        # REDscript 1.0.6 fails on Codeware 1.23.0 (Codeware.Global.reds:42175 OVERRIDE_RETURN_TYPE_MISMATCH).
+        pinned_tag="v0.5.32",
+    ),
+    Dependency(
+        key="codeware",
+        name="Codeware",
+        repo="psiberx/cp2077-codeware",
+        detect_rel="red4ext/plugins/Codeware/Codeware.dll",
+        asset_regex=r"^Codeware.*\.zip$",
+        local_zip_glob="Codeware*.zip",
+    ),
+    Dependency(
+        key="archivexl",
+        name="ArchiveXL",
+        repo="psiberx/cp2077-archive-xl",
+        detect_rel="red4ext/plugins/ArchiveXL/ArchiveXL.dll",
+        asset_regex=r"^ArchiveXL.*\.zip$",
+        local_zip_glob="ArchiveXL*.zip",
+    ),
+    Dependency(
+        key="tweakxl",
+        name="TweakXL",
+        repo="psiberx/cp2077-tweak-xl",
+        detect_rel="red4ext/plugins/TweakXL/TweakXL.dll",
+        asset_regex=r"^TweakXL.*\.zip$",
+        local_zip_glob="TweakXL*.zip",
+    ),
+    Dependency(
+        key="cet",
+        name="Cyber Engine Tweaks (CET)",
+        repo="maximegmd/CyberEngineTweaks",
+        detect_rel="bin/x64/plugins/cyber_engine_tweaks.asi",
+        asset_regex=r"^cet.*\.zip$",
+        local_zip_glob="CET*1.39.2*.zip",
+    ),
+]
+
+
+def get_pe_version(path: Path) -> Optional[str]:
+    """Read ProductVersion/FileVersion from a Windows PE file using PowerShell (read-only)."""
+    if not path.exists():
+        return None
+    if os.name == "nt":
+        try:
+            ps_cmd = (
+                f"$vi=(Get-Item -LiteralPath '{str(path).replace(chr(39), chr(39)*2)}').VersionInfo; "
+                "Write-Output \"$($vi.ProductVersion)|$($vi.FileVersion)\""
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                parts = res.stdout.strip().split("|")
+                prod = parts[0].strip() if parts else ""
+                fver = parts[1].strip() if len(parts) > 1 else ""
+                return fver or prod or "Installed"
+        except Exception:
+            pass
+    return "Installed"
+
+
+def detect_game_dir() -> Optional[Path]:
+    candidates: list[Path] = [
+        Path(r"C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077"),
+        Path(r"C:\Program Files (x86)\GOG Galaxy\Games\Cyberpunk 2077"),
+        Path(r"C:\GOG Games\Cyberpunk 2077"),
+        Path(r"C:\Program Files\Epic Games\Cyberpunk2077"),
+    ]
+    vdf = Path(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf")
+    if vdf.exists():
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+                lib = Path(m.group(1).replace("\\\\", "\\"))
+                candidates.append(lib / "steamapps" / "common" / "Cyberpunk 2077")
+        except Exception:
+            pass
+
+    seen: set[str] = set()
+    for c in candidates:
+        key = str(c).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if (c / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def find_local_zip(dep: Dependency) -> Optional[Path]:
+    if not dep.local_zip_glob or not DOWNLOADS_DIR.exists():
+        return None
+    matches = sorted(
+        DOWNLOADS_DIR.glob(dep.local_zip_glob),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    # Only reuse Downloads zip automatically for CET 1.39.2 (known 2.51 build) or redscript 0.5.32
+    for m in matches:
+        name = m.name.lower()
+        if dep.key == "cet" and "1.39.2" in name:
+            return m
+        if dep.key == "redscript" and "0.5.32" in name:
+            return m
+    return None
+
+
+def query_latest_release(dep: Dependency) -> tuple[str, str, Optional[str]]:
+    """Query GitHub release API (pinned tag if set, else latest). Returns (tag, asset_url, error)."""
+    if dep.pinned_tag:
+        url = f"https://api.github.com/repos/{dep.repo}/releases/tags/{dep.pinned_tag}"
+    else:
+        url = f"https://api.github.com/repos/{dep.repo}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "unknown")
+        assets = data.get("assets") or []
+        rx = re.compile(dep.asset_regex, re.IGNORECASE)
+        chosen_url = ""
+        for asset in assets:
+            aname = str(asset.get("name") or "")
+            if rx.match(aname) and not any(
+                bad in aname.lower() for bad in ("pdb", "source", "debug", "mac", "linux")
+            ):
+                chosen_url = str(asset.get("browser_download_url") or "")
+                break
+        if not chosen_url:
+            for asset in assets:
+                aname = str(asset.get("name") or "")
+                if aname.lower().endswith(".zip") and "pdb" not in aname.lower():
+                    chosen_url = str(asset.get("browser_download_url") or "")
+                    break
+        return tag, chosen_url, None
+    except urllib.error.HTTPError as e:
+        return "Unavailable", "", f"HTTP {e.code}"
+    except Exception as e:
+        return "Unavailable", "", str(e)
+
+
+def inspect_all(game_dir: Optional[Path], log_fn: Callable[[str], None]) -> list[Dependency]:
+    results: list[Dependency] = []
+    for base in DEPENDENCIES:
+        dep = Dependency(
+            key=base.key,
+            name=base.name,
+            repo=base.repo,
+            detect_rel=base.detect_rel,
+            asset_regex=base.asset_regex,
+            local_zip_glob=base.local_zip_glob,
+            pinned_tag=base.pinned_tag,
+        )
+        if game_dir:
+            target = game_dir / dep.detect_rel
+            ver = get_pe_version(target)
+            dep.installed_version = ver if ver else "Not installed"
+        else:
+            dep.installed_version = "Unknown (no game dir)"
+
+        dep.local_zip = find_local_zip(dep)
+        tag, durl, err = query_latest_release(dep)
+        dep.latest_version = tag
+        dep.download_url = durl
+
+        if err:
+            if dep.local_zip:
+                dep.status = f"Local zip ready ({dep.local_zip.name})"
+            else:
+                dep.status = f"GitHub check failed ({err})"
+            log_fn(f"[WARN] {dep.name}: {dep.status}")
+        else:
+            norm_tag = tag.lstrip("vV")
+            if dep.installed_version == "Not installed":
+                dep.status = f"Missing -> will install {tag}"
+            elif norm_tag and norm_tag in dep.installed_version:
+                dep.status = f"Up to date ({tag})"
+            elif dep.local_zip and dep.installed_version == "Installed":
+                dep.status = f"Local zip ready ({dep.local_zip.name})"
+            else:
+                dep.status = f"Update available ({dep.installed_version} -> {tag})"
+            log_fn(
+                f"[INFO] {dep.name}: installed={dep.installed_version} | latest={tag} | "
+                f"asset={'OK' if durl else 'MISSING'}"
+                + (f" | local={dep.local_zip.name}" if dep.local_zip else "")
+            )
+        results.append(dep)
+    return results
+
+
+def backup_existing(game_dir: Path, rel_path: Path, backup_dir: Path) -> None:
+    src = game_dir / rel_path
+    if src.exists() and src.is_file():
+        dst = backup_dir / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def download_file(url: str, dest: Path, log_fn: Callable[[str], None]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    log_fn(f"Downloading {dest.name}...")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def extract_zip_with_backup(zip_path: Path, game_dir: Path, backup_dir: Path, log_fn: Callable[[str], None]) -> None:
+    log_fn(f"Extracting {zip_path.name} -> {game_dir}")
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = Path(info.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            backup_existing(game_dir, rel, backup_dir)
+            dest = game_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def install_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> None:
+    if not MOD_DIR.exists():
+        raise FileNotFoundError(f"Mod directory missing: {MOD_DIR}")
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = BACKUP_ROOT / f"nightlink_{ts}"
+    count = 0
+    for src in MOD_DIR.rglob("*"):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(MOD_DIR)
+        backup_existing(game_dir, rel, backup_dir)
+        dst = game_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        count += 1
+        log_fn(f"  Installed {rel}")
+    log_fn(f"[OK] NightLink mod installed ({count} files).")
+
+
+def uninstall_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> None:
+    targets = [
+        game_dir / "red4ext" / "plugins" / "NightLink",
+        game_dir / "r6" / "scripts" / "NightLink",
+        game_dir / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" / "NightLink",
+    ]
+    removed = 0
+    for t in targets:
+        if t.exists():
+            shutil.rmtree(t)
+            log_fn(f"  Removed {t.relative_to(game_dir)}")
+            removed += 1
+    log_fn(f"[OK] Uninstalled NightLink ({removed} folders removed).")
+
+
+def install_all_deps_and_mod(
+    game_dir: Path, deps: list[Dependency], log_fn: Callable[[str], None]
+) -> None:
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = BACKUP_ROOT / f"deps_{ts}"
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    for dep in deps:
+        if dep.local_zip and dep.local_zip.exists():
+            zip_path = dep.local_zip
+            log_fn(f"Reusing local archive for {dep.name}: {zip_path.name}")
+        elif dep.download_url:
+            fname = dep.download_url.rsplit("/", 1)[-1]
+            zip_path = CACHE_DIR / fname
+            if not zip_path.exists():
+                download_file(dep.download_url, zip_path, log_fn)
+            else:
+                log_fn(f"Using cached archive for {dep.name}: {zip_path.name}")
+        else:
+            log_fn(f"[SKIP] {dep.name}: no download URL or local zip available.")
+            continue
+        extract_zip_with_backup(zip_path, game_dir, backup_dir, log_fn)
+
+    install_nightlink_mod(game_dir, log_fn)
+    log_fn(f"[DONE] All dependencies + NightLink installed! Backups saved to {backup_dir}")
+
+
+def run_cli_check() -> int:
+    print(f"=== {APP_TITLE} — Read-Only Check ===")
+    game_dir = detect_game_dir()
+    if game_dir:
+        exe = game_dir / "bin" / "x64" / "Cyberpunk2077.exe"
+        exe_ver = get_pe_version(exe)
+        print(f"Game directory: {game_dir}")
+        print(f"Cyberpunk2077.exe: {exe_ver}")
+    else:
+        print("Game directory: NOT FOUND")
+
+    nl_dll = MOD_DIR / "red4ext" / "plugins" / "NightLink" / "NightLink.dll"
+    relay_exe = PROJECT_ROOT / "relay" / "nightlink_relay.exe"
+    print(f"Built NightLink.dll: {'PRESENT (' + str(nl_dll.stat().st_size) + ' B)' if nl_dll.exists() else 'MISSING'}")
+    print(f"Built nightlink_relay.exe: {'PRESENT (' + str(relay_exe.stat().st_size) + ' B)' if relay_exe.exists() else 'MISSING'}")
+    print("\nChecking required Patch 2.51 dependencies:")
+    deps = inspect_all(game_dir, print)
+
+    print("\nSummary:")
+    for d in deps:
+        print(f"  - {d.name:28s} | {d.status}")
+    return 0
+
+
+def run_gui() -> None:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+    root = tk.Tk()
+    root.title(APP_TITLE)
+    root.geometry("760x560")
+    root.minsize(680, 480)
+
+    detected = detect_game_dir()
+    game_var = tk.StringVar(value=str(detected) if detected else "")
+    deps_state: list[Dependency] = []
+
+    top = ttk.Frame(root, padding=10)
+    top.pack(fill=tk.X)
+    ttk.Label(top, text="Cyberpunk 2077 Directory:").pack(side=tk.LEFT)
+    entry = ttk.Entry(top, textvariable=game_var, width=58)
+    entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+    def browse() -> None:
+        chosen = filedialog.askdirectory(title="Select Cyberpunk 2077 folder")
+        if chosen:
+            game_var.set(chosen)
+
+    ttk.Button(top, text="Browse...", command=browse).pack(side=tk.LEFT)
+
+    tree_frame = ttk.Frame(root, padding=(10, 0, 10, 6))
+    tree_frame.pack(fill=tk.BOTH, expand=True)
+    cols = ("name", "installed", "latest", "status")
+    tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=8)
+    tree.heading("name", text="Dependency")
+    tree.heading("installed", text="Installed")
+    tree.heading("latest", text="Latest GitHub")
+    tree.heading("status", text="Status")
+    tree.column("name", width=190)
+    tree.column("installed", width=150)
+    tree.column("latest", width=110)
+    tree.column("status", width=260)
+    tree.pack(fill=tk.BOTH, expand=True)
+
+    btn_frame = ttk.Frame(root, padding=(10, 4))
+    btn_frame.pack(fill=tk.X)
+
+    log_box = scrolledtext.ScrolledText(root, height=11, state=tk.DISABLED, font=("Consolas", 9))
+    log_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
+
+    def log_ui(msg: str) -> None:
+        def _append() -> None:
+            log_box.configure(state=tk.NORMAL)
+            log_box.insert(tk.END, msg + "\n")
+            log_box.see(tk.END)
+            log_box.configure(state=tk.DISABLED)
+
+        root.after(0, _append)
+
+    def refresh_tree(deps: list[Dependency]) -> None:
+        def _upd() -> None:
+            for item in tree.get_children():
+                tree.delete(item)
+            for d in deps:
+                tree.insert("", tk.END, values=(d.name, d.installed_version, d.latest_version, d.status))
+
+        root.after(0, _upd)
+
+    def get_valid_game_dir() -> Optional[Path]:
+        p = Path(game_var.get().strip())
+        if not (p / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+            messagebox.showerror(
+                APP_TITLE,
+                "Could not find bin\\x64\\Cyberpunk2077.exe in the selected directory.",
+            )
+            return None
+        return p
+
+    def set_busy(busy: bool) -> None:
+        st = tk.DISABLED if busy else tk.NORMAL
+        for b in buttons:
+            root.after(0, lambda btn=b, state=st: btn.configure(state=state))
+
+    def do_check() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            nonlocal deps_state
+            log_ui("Checking installed versions and latest GitHub releases...")
+            exe_ver = get_pe_version(gd / "bin" / "x64" / "Cyberpunk2077.exe")
+            log_ui(f"Game EXE: {exe_ver}")
+            deps_state = inspect_all(gd, log_ui)
+            refresh_tree(deps_state)
+            set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_install_all() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "Close Cyberpunk 2077 before installing.\n\nDownload/install all Patch 2.51 dependencies + NightLink v0.1 now?",
+        ):
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            nonlocal deps_state
+            try:
+                if not deps_state:
+                    deps_state = inspect_all(gd, log_ui)
+                    refresh_tree(deps_state)
+                install_all_deps_and_mod(gd, deps_state, log_ui)
+                deps_state = inspect_all(gd, log_ui)
+                refresh_tree(deps_state)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_install_mod_only() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                install_nightlink_mod(gd, log_ui)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_uninstall() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        if not messagebox.askyesno(APP_TITLE, "Remove NightLink mod files from the game directory?"):
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                uninstall_nightlink_mod(gd, log_ui)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_launch() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        exe = gd / "bin" / "x64" / "Cyberpunk2077.exe"
+        try:
+            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            log_ui(f"Launched {exe}")
+        except Exception as e:
+            log_ui(f"[ERROR] Could not launch game: {e}")
+
+    def do_start_relay() -> None:
+        relay_exe = PROJECT_ROOT / "relay" / "nightlink_relay.exe"
+        if not relay_exe.exists():
+            messagebox.showerror(APP_TITLE, f"Relay binary not found:\n{relay_exe}")
+            return
+        try:
+            subprocess.Popen([str(relay_exe), "--port", "27078"], cwd=str(relay_exe.parent))
+            log_ui("Started local NightLink Relay on UDP 27078 (zero-Steam room codes enabled).")
+        except Exception as e:
+            log_ui(f"[ERROR] Could not start relay: {e}")
+
+    buttons = [
+        ttk.Button(btn_frame, text="Check Status", command=do_check),
+        ttk.Button(btn_frame, text="Install / Update All (2.51)", command=do_install_all),
+        ttk.Button(btn_frame, text="Install NightLink Only", command=do_install_mod_only),
+        ttk.Button(btn_frame, text="Uninstall NightLink", command=do_uninstall),
+        ttk.Button(btn_frame, text="Start Relay (27078)", command=do_start_relay),
+        ttk.Button(btn_frame, text="Launch CP2077", command=do_launch),
+    ]
+    for b in buttons:
+        b.pack(side=tk.LEFT, padx=3)
+
+    if detected:
+        log_ui(f"Auto-detected Cyberpunk 2077: {detected}")
+        do_check()
+    else:
+        log_ui("Select your Cyberpunk 2077 directory and click 'Check Status'.")
+
+    root.mainloop()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only check of game directory, built NightLink.dll, and GitHub 2.51 releases",
+    )
+    args = parser.parse_args()
+    if args.check:
+        return run_cli_check()
+    run_gui()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

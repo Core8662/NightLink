@@ -1,0 +1,8 @@
+[package]
+name = "nightlink_relay"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-Steam standalone UDP room relay for NightLink Co-op"
+license = "MIT"
+
+[dependencies]
