@@ -139,7 +139,6 @@ local function neutralizePuppetAI(ent, p)
         Game.GetGodModeSystem():AddGodMode(ent:GetEntityID(), gameGodModeType.Immortal, CName.new("nightlink"))
     end)
     p.moveOff = true
-    animDbg("neutralizePuppetAI disabled=" .. tostring(disabledCount) .. " attached=" .. tostring(ent:IsAttached()))
 end
 
 local function setPuppetTransform(ent, x, y, z, yaw)
@@ -452,8 +451,9 @@ local function applyLocomotion(ent, p, speed, useNormalTree, dt)
                 AnimationControllerComponent.ApplyFeature(ent, CName.new("crowd_locomotion"), p.locoCrowd)
             end
             p.lastMoving = (speed > 0.15)
-            local locoEnum = p.lastMoving and gamedataNPCLocomotionMode.Moving or gamedataNPCLocomotionMode.Static
-            setNpcStateEnum(p, ent, "locomotionMode", locoEnum)
+            local locoT = gamedataNPCLocomotionMode or gamedataLocomotionMode
+            local locoEnum = locoT and (p.lastMoving and locoT.Moving or locoT.Static) or nil
+            if locoEnum then setNpcStateEnum(p, ent, "locomotionMode", locoEnum) end
             p.locoNorm = p.locoNorm or makeAnimFeature({ "animAnimFeature_Locomotion", "AnimFeature_Locomotion" })
             if p.locoNorm then
                 local moving = speed >= 0.25
@@ -715,14 +715,15 @@ local function pollWeaponAttached(ent, p)
         -- Re-apply combat pose now that the weapon entity actually exists in WeaponRight
         local hlEnum = gamedataNPCHighLevelState.Combat
         local stanceEnum = p.lastCrouch and gamedataNPCStanceState.Crouch or gamedataNPCStanceState.Stand
-        local locoEnum = p.lastMoving and gamedataNPCLocomotionMode.Moving or gamedataNPCLocomotionMode.Static
+        local locoT = gamedataNPCLocomotionMode or gamedataLocomotionMode
+        local locoEnum = locoT and (p.lastMoving and locoT.Moving or locoT.Static) or nil
         local ubEnum = p.lastUpperEnum or gamedataNPCUpperBodyState.Aim
         pcall(NPCPuppet.ChangeHighLevelState, ent, hlEnum)
         pcall(NPCPuppet.ChangeStanceState, ent, stanceEnum)
         pcall(NPCPuppet.ChangeUpperBodyState, ent, ubEnum)
         setNpcStateEnum(p, ent, "highLevelState", hlEnum, true)
         setNpcStateEnum(p, ent, "stanceState", stanceEnum, true)
-        setNpcStateEnum(p, ent, "locomotionMode", locoEnum, true)
+        if locoEnum then setNpcStateEnum(p, ent, "locomotionMode", locoEnum, true) end
         setNpcStateEnum(p, ent, "upperBodyState", ubEnum, true)
         animDbg("weapon ATTACHED inHand=true frames=" .. tostring(p.weaponWaitFrames) .. " wt=" .. wt .. " (pose re-applied)")
     elseif p.weaponWaitFrames >= 60 then
@@ -743,7 +744,7 @@ end
 function M.cleanupOrphans()
     pcall(function()
         local des = Game.GetDynamicEntitySystem()
-        if not des then return end
+        if not (des and des:IsReady()) then return end
         local ids = des:GetTaggedIDs(CName.new(M.TAG))
         if not ids then return end
         local tracked = {}
