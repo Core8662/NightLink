@@ -14,7 +14,7 @@
 namespace nightlink {
 
 inline constexpr uint8_t kMagic[4] = {'N', 'L', 'K', '1'};
-inline constexpr uint16_t kProtocolVersion = 4;
+inline constexpr uint16_t kProtocolVersion = 5;
 inline constexpr uint16_t kDefaultPort = 27077;
 inline constexpr uint16_t kDefaultRelayPort = 27078;
 inline constexpr uint8_t kMaxPeers = 8; // Peer 0 = Host, Peers 1..7 = Clients
@@ -96,6 +96,7 @@ public:
     NetCore(const NetCore&) = delete;
     NetCore& operator=(const NetCore&) = delete;
 
+    void SetRoomPassword(const std::string& password);
     std::string Host(uint16_t port, const std::string& playerName);
     std::string Join(const std::string& ip, uint16_t port, const std::string& playerName);
     std::string HostViaRelay(const std::string& relayIp, uint16_t relayPort,
@@ -130,6 +131,9 @@ public:
 
     // "role|connected|localId|peerCount|pingMs|lastError"
     std::string GetStatus() const;
+
+    // "lossPct|txKbps|rxKbps|jitterMs|txPkts|rxPkts"
+    std::string GetNetStats() const;
 
     bool IsRunning() const { return m_running.load(); }
 
@@ -203,6 +207,7 @@ private:
     static bool WinsockInit();
     static bool ResolveIPv4(const std::string& ip, uint16_t port, Endpoint& out);
     static uint32_t GenerateToken();
+    static uint64_t HashPassword(const std::string& password);
     static std::string SanitizeField(const std::string& s, size_t maxLen);
     static std::string SanitizeRoomCode(const std::string& s);
     static std::vector<uint8_t> BuildPacket(PacketType type, uint32_t seq, uint8_t peerId,
@@ -236,6 +241,7 @@ private:
     mutable std::mutex m_stateMutex;
     std::string m_localName;
     std::string m_roomCode;
+    uint64_t m_roomPassHash = 0;
     Endpoint m_hostEp;
     Endpoint m_relayEp;
     uint32_t m_clientToken = 0;
@@ -243,10 +249,26 @@ private:
     uint32_t m_nextStateSeq = 1;
     uint32_t m_nextReliableSeq = 1;
     uint8_t m_nextPeerId = 1;
+    bool m_authRejected = false;
+    bool m_reconnecting = false;
+    uint32_t m_reconnectAttempts = 0;
+    std::chrono::steady_clock::time_point m_lastReconnectSent{};
     std::chrono::steady_clock::time_point m_lastHelloSent{};
     std::chrono::steady_clock::time_point m_lastRelayRegSent{};
     std::chrono::steady_clock::time_point m_lastHostRecv{};
     std::chrono::steady_clock::time_point m_lastPingSent{};
+    // Rolling network telemetry
+    std::chrono::steady_clock::time_point m_statsWindowStart{};
+    uint64_t m_txBytesWindow = 0;
+    uint64_t m_rxBytesWindow = 0;
+    float m_txKbps = 0.0f;
+    float m_rxKbps = 0.0f;
+    uint64_t m_txPackets = 0;
+    uint64_t m_rxPackets = 0;
+    uint64_t m_reliableSent = 0;
+    uint64_t m_reliableRetried = 0;
+    uint32_t m_lastRttMs = 0;
+    float m_jitterMs = 0.0f;
     std::unordered_map<uint8_t, PeerInfo> m_peers;
     std::unordered_map<std::string, uint8_t> m_epToPeer;
     std::unordered_map<uint32_t, uint8_t> m_tokenToPeer;

@@ -58,7 +58,9 @@ function M.handleLine(line, ctx, now)
     local appearance = ctx and ctx.appearance or nil
     local cyberware = ctx and ctx.cyberware or nil
     local combat = ctx and ctx.combat or nil
+    local hud = ctx and ctx.hud or nil
     local localId = ctx and ctx.localId or 0
+    local localName = ctx and ctx.localName or "You"
     local peerCount = ctx and ctx.peerCount or 0
 
     if kind == "J" then
@@ -106,7 +108,7 @@ function M.handleLine(line, ctx, now)
         p.downed = hasBit(p.flags, 32)
         p.hasState = true
         if puppets then
-            puppets.setState(pid, p.x, p.y, p.z, p.yaw, p.vx, p.vy, p.vz, p.flags, now)
+            puppets.setState(pid, p.x, p.y, p.z, p.yaw, p.vx, p.vy, p.vz, p.flags, now, p.pitch)
         end
     elseif kind == "V" then
         local pid = tonumber(parts[2])
@@ -149,28 +151,54 @@ function M.handleLine(line, ctx, now)
             end
         elseif evKind == "look" then
             if appearance and puppets and pid then
-                local gender, items = appearance.parse(payload)
-                puppets.setLook(pid, gender, items)
+                local gender, items, presetIdx = appearance.parse(payload)
+                puppets.setLook(pid, gender, items, presetIdx)
             end
         elseif evKind == "shot" then
             if combat then
-                combat.handleShot(pid, payload, localId, puppets)
+                combat.handleShot(pid, payload, localId, puppets, name)
             end
         elseif evKind == "downed" then
-            local isDown = (payload == "1")
+            local dp = splitPipe(payload)
+            local isDown = (dp[1] == "1")
             if pid and M.peers[pid] then
                 M.peers[pid].downed = isDown
             end
             if isDown then
                 pushChat(string.format("! %s is DOWNED — get within 4m to revive!", name))
+                local attackerId = tonumber(dp[2]) or -1
+                local weaponRec = dp[3] or ""
+                local isHs = (dp[4] == "1")
+                local attackerName = nil
+                if attackerId == localId then
+                    attackerName = localName
+                elseif attackerId >= 0 and M.peers[attackerId] then
+                    attackerName = M.peers[attackerId].name
+                end
+                if attackerName and combat and combat.recordDown then
+                    combat.recordDown(attackerId, attackerName)
+                end
+                if hud and hud.pushKillFeed then
+                    local wTag = (weaponRec ~= "" and combat and combat.shortWeaponName) and (" [" .. combat.shortWeaponName(weaponRec) .. "]") or ""
+                    local hsTag = isHs and " [HS]" or ""
+                    local feed = attackerName
+                        and string.format("%s DOWNED %s%s%s", attackerName, name, wTag, hsTag)
+                        or string.format("%s is DOWNED", name)
+                    hud.pushKillFeed(feed, isHs, now)
+                end
             end
         elseif evKind == "revive" then
             local targetId = tonumber(payload) or -1
+            if combat and combat.recordRevive and pid ~= nil then
+                combat.recordRevive(pid, name)
+            end
             if combat and combat.handleRevive(targetId, localId) then
                 pushChat(string.format("* %s revived you!", name))
+                if hud and hud.pushKillFeed then hud.pushKillFeed(string.format("%s REVIVED %s", name, localName), false, now) end
             elseif targetId >= 0 and M.peers[targetId] then
                 M.peers[targetId].downed = false
                 pushChat(string.format("* %s revived %s", name, M.peers[targetId].name))
+                if hud and hud.pushKillFeed then hud.pushKillFeed(string.format("%s REVIVED %s", name, M.peers[targetId].name), false, now) end
             end
         elseif evKind == "weather" then
             if payload ~= "" then
@@ -218,7 +246,7 @@ function M.handleLine(line, ctx, now)
             if cyberware then cyberware.handleCyberware(pid, payload, puppets) end
         elseif evKind == "qh" then
             if puppets and pid and puppets.pulseQuickhack then puppets.pulseQuickhack(pid) end
-            if cyberware then cyberware.handleQuickhack(payload, localId, combat and combat.friendlyFire, pushChat, name) end
+            if cyberware then cyberware.handleQuickhack(payload, localId, combat and combat.friendlyFire, pushChat, name, pid) end
         elseif evKind == "tp_bring" then
             local tp = splitPipe(payload)
             local bx, by, bz, byaw = tonumber(tp[1]), tonumber(tp[2]), tonumber(tp[3]), tonumber(tp[4]) or 0
@@ -248,7 +276,7 @@ function M.handleLine(line, ctx, now)
             if combat then combat.downed = false end
             pushChat(string.format("* %s healed everyone to 100%%", name))
         elseif evKind == "melee" then
-            if combat then combat.handleMelee(pid, payload, localId, puppets) end
+            if combat then combat.handleMelee(pid, payload, localId, puppets, name) end
         elseif evKind == "grenade" then
             if combat then combat.handleGrenade(payload, pushChat, name) end
         elseif evKind == "stars" then

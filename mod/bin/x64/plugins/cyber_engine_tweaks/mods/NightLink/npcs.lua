@@ -14,6 +14,67 @@ M.STALE_SECONDS = 3.0
 
 M.mirrors = {} -- [key] = { id, owner, netId, rec, x, y, z, yaw, tx, ty, tz, tyaw, hp, flags, lastAt }
 M.bosses = {}  -- [key] = { rec, hp, lastAt }
+M.hostActiveCount = 0
+
+local function makeAnimFeature(names)
+    for _, name in ipairs(names) do
+        local ok, obj = pcall(function() return NewObject(name) end)
+        if ok and obj then return obj end
+        local cls = _G[name]
+        if cls and cls.new then
+            local ok2, obj2 = pcall(cls.new)
+            if ok2 and obj2 then return obj2 end
+        end
+    end
+    return nil
+end
+
+local function neutralizeMirrorAI(ent, m)
+    if m.aiOff then return end
+    local disableNames = {
+        "moveComponent",
+        "movePoliciesComponent",
+        "AIComponent",
+        "ReactionManager",
+        "SenseComponent",
+        "TargetTracker",
+        "HitReactionComponent",
+    }
+    for _, name in ipairs(disableNames) do
+        pcall(function()
+            local comp = ent:FindComponentByName(CName.new(name))
+            if comp then comp:Toggle(false) end
+        end)
+    end
+    pcall(function()
+        local ai = ent:GetAIControllerComponent()
+        if ai then ai:Toggle(false) end
+    end)
+    m.aiOff = true
+end
+
+local function applyMirrorWalk(ent, m, speed)
+    pcall(function()
+        m.locoCrowd = m.locoCrowd or makeAnimFeature({ "animAnimFeature_CrowdLocomotion", "AnimFeature_CrowdLocomotion" })
+        m.locoCrowdAnim = m.locoCrowdAnim or makeAnimFeature({ "animAnimFeature_Crowd", "AnimFeature_Crowd" })
+        if not (m.locoCrowd and m.locoCrowdAnim) then return end
+        m.locoCrowd.isCrowd = true
+        m.locoCrowd.speed = speed
+        AnimationControllerComponent.ApplyFeature(ent, CName.new("crowd_locomotion"), m.locoCrowd)
+        local locoState, speedType = 0, 0
+        if speed >= 4.5 then
+            locoState, speedType = 5, 2
+        elseif speed >= 2.5 then
+            locoState, speedType = 4, 1
+        elseif speed >= 0.25 then
+            locoState, speedType = 3, 1
+        end
+        m.locoCrowdAnim.locomotionState = locoState
+        m.locoCrowdAnim.speedType = speedType
+        m.locoCrowdAnim.animScale = 1.0
+        AnimationControllerComponent.ApplyFeature(ent, CName.new("crowdAnimFeature"), m.locoCrowdAnim)
+    end)
+end
 
 local function hasBit(flags, mask)
     return (math.floor((flags or 0) / mask) % 2) == 1
@@ -47,7 +108,10 @@ function M.clearAll()
 end
 
 function M.sendHostBatch(dt, isHost, connected)
-    if not (M.enabled and isHost and connected) then return end
+    if not (M.enabled and isHost and connected) then
+        M.hostActiveCount = 0
+        return
+    end
     if type(NightLink_SendNpcBatch) ~= "function" then return end
 
     M.scanTimer = M.scanTimer + (dt or 0)
@@ -58,7 +122,12 @@ function M.sendHostBatch(dt, isHost, connected)
         return NightLinkBridge.ScanNearbyHostileNPCs(M.maxNpcs, M.maxDist)
     end)
     if ok and type(batch) == "string" and batch ~= "" then
+        local n = 1
+        for _ in string.gmatch(batch, ";") do n = n + 1 end
+        M.hostActiveCount = n
         pcall(NightLink_SendNpcBatch, batch)
+    else
+        M.hostActiveCount = 0
     end
 end
 
@@ -122,10 +191,16 @@ function M.update(dt, now)
         else
             local ent = Game.FindEntityByID(m.id)
             if ent then
+                local attached = false
+                pcall(function() attached = ent:IsAttached() == true end)
+                if attached and not m.aiOff then
+                    neutralizeMirrorAI(ent, m)
+                end
                 if not m.dedupDone then
                     m.dedupDone = true
                     pcall(function() NightLinkBridge.HideDuplicateLocalNpc(m.x, m.y, m.z, m.rec, ent) end)
                 end
+                local prevX, prevY = m.x, m.y
                 local dx, dy, dz = m.tx - m.x, m.ty - m.y, m.tz - m.z
                 if (dx * dx + dy * dy + dz * dz) > 400.0 then
                     m.x, m.y, m.z, m.yaw = m.tx, m.ty, m.tz, m.tyaw
@@ -135,10 +210,22 @@ function M.update(dt, now)
                     m.z = m.z + dz * alpha
                     m.yaw = lerpAngleDeg(m.yaw, m.tyaw, alpha)
                 end
-                if tp then
+                local okWt = pcall(function()
+                    local wt = WorldTransform.new()
+                    wt:SetPosition(Vector4.new(m.x, m.y, m.z, 1))
+                    wt:SetOrientationEuler(EulerAngles.new(0, 0, m.yaw))
+                    ent:SetWorldTransform(wt)
+                end)
+                if not okWt and tp then
                     pcall(function()
                         tp:Teleport(ent, Vector4.new(m.x, m.y, m.z, 1), EulerAngles.new(0, 0, m.yaw))
                     end)
+                end
+                local stepDt = math.max(0.005, dt or 0.016)
+                local speed = math.sqrt((m.x - prevX) ^ 2 + (m.y - prevY) ^ 2) / stepDt
+                m.smoothSpeed = (m.smoothSpeed or 0) * 0.75 + speed * 0.25
+                if attached then
+                    applyMirrorWalk(ent, m, m.smoothSpeed)
                 end
                 if m.lastAppliedHp ~= m.hp then
                     m.lastAppliedHp = m.hp

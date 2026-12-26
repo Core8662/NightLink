@@ -2,16 +2,18 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $root "dist"
-$stageDir = Join-Path $distDir "stage_NightLink_v1.1.0"
-$zipPath = Join-Path $distDir "NightLink-v1.1.0-CP2077-2.51.zip"
+$stageDir = Join-Path $distDir "stage_NightLink_v1.2.0"
+$zipPath = Join-Path $distDir "NightLink-v1.2.0-CP2077-2.51.zip"
 
 Write-Host "=== [1/4] Building NightLink.dll & nightlink_net_test.exe ==="
 cmd.exe /c (Join-Path $root "scripts\build.bat")
 if ($LASTEXITCODE -ne 0) { throw "C++ build / direct tests failed (exit $LASTEXITCODE)" }
 
-Write-Host "=== [2/4] Building Rust nightlink_relay.exe (v1.0.0) ==="
+Write-Host "=== [2/4] Testing & Building Rust nightlink_relay.exe (v1.2.0) ==="
 Push-Location (Join-Path $root "relay")
 try {
+    cargo test
+    if ($LASTEXITCODE -ne 0) { throw "Rust relay unit tests failed (exit $LASTEXITCODE)" }
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "Rust relay build failed (exit $LASTEXITCODE)" }
     Copy-Item "target\release\nightlink_relay.exe" "nightlink_relay.exe" -Force
@@ -19,7 +21,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [3/4] Running live Relay integration test (10/10) ==="
+Write-Host "=== [3/4] Running live Relay integration test (14/14) ==="
 $relayExe = Join-Path $root "relay\nightlink_relay.exe"
 $testExe = Join-Path $root "build\nightlink_net_test.exe"
 $proc = Start-Process -FilePath $relayExe -ArgumentList "--port","27299" -PassThru -WindowStyle Hidden

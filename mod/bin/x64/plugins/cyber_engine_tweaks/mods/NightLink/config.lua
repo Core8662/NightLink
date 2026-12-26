@@ -12,17 +12,22 @@ M.defaults = {
     relayIp = "127.0.0.1",
     relayPort = 27078,
     roomCode = "NC77",
+    roomPassword = "",
+    puppetPreset = 1,
     friendlyFire = false,
     npcSync = true,
     maxNpcs = 12,
     questSync = false,
     heatSync = false, -- independent wanted levels per player by default
+    propSync = true,
+    deviceSync = true,
     pvp60Hz = false,
     interpDelayMs = 60,
     voiceEnabled = false,
     voiceVolume = 1.0,
     hudEnabled = true,
     hudYPercent = 36,
+    nameplates = true,
 }
 
 function M.load(target)

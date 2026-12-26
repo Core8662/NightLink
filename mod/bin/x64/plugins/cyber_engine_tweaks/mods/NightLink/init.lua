@@ -1,4 +1,4 @@
--- NightLink Co-op v1.0.0 (Milestones 1–5 Complete)
+-- NightLink Co-op v1.2.0 (Patch 2.51)
 -- Zero-Steam Direct-IP, Room-Code Relay & Spatial UDP Voice multiplayer for Cyberpunk 2077 2.51.
 
 local config = require("config")
@@ -25,6 +25,8 @@ local ui = {
     relayIp = "127.0.0.1",
     relayPort = 27078,
     roomCode = "NC77",
+    roomPassword = "",
+    puppetPreset = 1,
     chatInput = "",
     votePrompt = "Push forward or go stealth?",
     voteOpts = "Push;Stealth",
@@ -85,17 +87,22 @@ local function savePrefs()
         relayIp = ui.relayIp,
         relayPort = ui.relayPort,
         roomCode = ui.roomCode,
+        roomPassword = ui.roomPassword,
+        puppetPreset = ui.puppetPreset,
         friendlyFire = combat.friendlyFire,
         npcSync = npcs.enabled,
         maxNpcs = npcs.maxNpcs,
         questSync = quests.enabled,
         heatSync = world.heatSyncEnabled,
+        propSync = world.propSyncEnabled,
+        deviceSync = world.deviceSyncEnabled,
         pvp60Hz = ui.pvp60Hz,
         interpDelayMs = ui.interpDelayMs,
         voiceEnabled = ui.voiceEnabled,
         voiceVolume = ui.voiceVolume,
         hudEnabled = hud.enabled,
         hudYPercent = hud.yPercent,
+        nameplates = hud.nameplatesEnabled,
     })
 end
 
@@ -108,17 +115,23 @@ local function loadPrefs()
     ui.relayIp = cfg.relayIp
     ui.relayPort = cfg.relayPort
     ui.roomCode = cfg.roomCode
+    ui.roomPassword = cfg.roomPassword or ""
+    ui.puppetPreset = tonumber(cfg.puppetPreset) or 1
+    appearance.presetIdx = ui.puppetPreset
     combat.friendlyFire = cfg.friendlyFire
     npcs.enabled = cfg.npcSync
     npcs.maxNpcs = cfg.maxNpcs
     quests.enabled = cfg.questSync
     world.heatSyncEnabled = cfg.heatSync
+    world.propSyncEnabled = (cfg.propSync ~= false)
+    world.deviceSyncEnabled = (cfg.deviceSync ~= false)
     ui.pvp60Hz = cfg.pvp60Hz
     ui.interpDelayMs = cfg.interpDelayMs
     ui.voiceEnabled = cfg.voiceEnabled
     ui.voiceVolume = cfg.voiceVolume
     hud.enabled = (cfg.hudEnabled ~= false)
     hud.yPercent = tonumber(cfg.hudYPercent) or 36
+    hud.nameplatesEnabled = (cfg.nameplates ~= false)
 end
 
 local function parseStatus()
@@ -279,6 +292,7 @@ local function doHost()
     if not nativeAvailable() then ui.statusMsg = "NightLink.dll not loaded!" return end
     resetWorld()
     savePrefs()
+    if type(NightLink_SetPassword) == "function" then pcall(NightLink_SetPassword, ui.roomPassword or "") end
     local ok, res
     if ui.useRelay then
         ok, res = pcall(NightLink_HostRelay, ui.relayIp, tonumber(ui.relayPort) or 27078, ui.roomCode, ui.name)
@@ -296,6 +310,7 @@ local function doJoin()
     if not nativeAvailable() then ui.statusMsg = "NightLink.dll not loaded!" return end
     resetWorld()
     savePrefs()
+    if type(NightLink_SetPassword) == "function" then pcall(NightLink_SetPassword, ui.roomPassword or "") end
     local ok, res
     if ui.useRelay then
         ok, res = pcall(NightLink_JoinRelay, ui.relayIp, tonumber(ui.relayPort) or 27078, ui.roomCode, ui.name)
@@ -318,13 +333,13 @@ end
 
 local function drawUI()
     if not ui.open then return end
-    ImGui.SetNextWindowSize(500, 620, ImGuiCond.FirstUseEver)
-    if not ImGui.Begin("NightLink Co-op v1.1.0") then ImGui.End() return end
+    ImGui.SetNextWindowSize(500, 640, ImGuiCond.FirstUseEver)
+    if not ImGui.Begin("NightLink Co-op v1.2.0") then ImGui.End() return end
 
     parseStatus()
     if not nativeAvailable() then
         ImGui.TextColored(1.0, 0.35, 0.35, 1.0, "NightLink.dll / NightLink.reds not loaded!")
-        ImGui.TextWrapped("Run Launch_NightLink_Installer.bat to install Patch 2.51 dependencies and NightLink v1.0.0.")
+        ImGui.TextWrapped("Run Launch_NightLink_Installer.bat to install Patch 2.51 dependencies and NightLink v1.2.0.")
         ImGui.End()
         return
     end
@@ -368,6 +383,23 @@ local function drawUI()
             else
                 ui.ip = ImGui.InputText("Host IP", ui.ip, 64)
                 ui.port = ImGui.InputInt("UDP Port", ui.port)
+            end
+            ui.roomPassword = ImGui.InputText("Room Password / PIN (opt)", ui.roomPassword or "", 32)
+            if puppets.PRESETS and #puppets.PRESETS > 0 then
+                local curPreset = puppets.PRESETS[ui.puppetPreset] or puppets.PRESETS[1]
+                ImGui.TextDisabled("Puppet Preset: " .. tostring(curPreset.label))
+                for i, pr in ipairs(puppets.PRESETS) do
+                    local sel = (i == ui.puppetPreset)
+                    if sel then ImGui.PushStyleColor(ImGuiCol.Button, 0.16, 0.62, 0.68, 1.0) end
+                    if ImGui.Button(pr.label .. "##pp" .. i) then
+                        ui.puppetPreset = i
+                        appearance.presetIdx = i
+                        savePrefs()
+                        if state.connected then appearance.broadcastNow() end
+                    end
+                    if sel then ImGui.PopStyleColor(1) end
+                    if i ~= 3 and i ~= #puppets.PRESETS then ImGui.SameLine() end
+                end
             end
             if state.role == "idle" then
                 if ImGui.Button("Host Game", 130, 0) then doHost() end
@@ -418,9 +450,24 @@ local function drawUI()
             ImGui.Separator()
             local hVal, hCh = ImGui.Checkbox("Show Lobby HUD (below mission)", hud.enabled)
             if hCh then hud.enabled = hVal; savePrefs() end
+            local npVal, npCh = ImGui.Checkbox("3D Overhead Nameplates (60m)", hud.nameplatesEnabled)
+            if npCh then hud.nameplatesEnabled = npVal; savePrefs() end
             if hud.enabled then
                 local hyVal, hyCh = ImGui.SliderInt("HUD Vertical Pos (%)", hud.yPercent, 15, 75)
                 if hyCh then hud.yPercent = hyVal; savePrefs() end
+            end
+            local sbVal, sbCh = ImGui.Checkbox("PvP Scoreboard", combat.showScoreboard == true)
+            if sbCh then combat.showScoreboard = sbVal end
+            if combat.showScoreboard then
+                ImGui.SameLine()
+                if ImGui.Button("Reset Stats##party") and combat.resetStats then combat.resetStats() end
+                local anyStat = false
+                for _, st in pairs(combat.stats or {}) do
+                    anyStat = true
+                    ImGui.TextDisabled(string.format("  %-14s | Downs: %d | Revives: %d | Dmg: %.0f%%",
+                        tostring(st.name), st.downs or 0, st.revives or 0, st.damage or 0))
+                end
+                if not anyStat then ImGui.TextDisabled("  No PvP stats recorded yet.") end
             end
 
             local anyBoss = false
@@ -461,6 +508,11 @@ local function drawUI()
             end
             local hVal, hCh = ImGui.Checkbox("Force Shared Police Heat (OFF = Independent)", world.heatSyncEnabled)
             if hCh then world.heatSyncEnabled = hVal; savePrefs() end
+            local psVal, psCh = ImGui.Checkbox("Destructible Prop Sync", world.propSyncEnabled)
+            if psCh then world.propSyncEnabled = psVal; savePrefs() end
+            ImGui.SameLine()
+            local dsVal, dsCh = ImGui.Checkbox("Lift / Device Sync", world.deviceSyncEnabled)
+            if dsCh then world.deviceSyncEnabled = dsVal; savePrefs() end
 
             if state.role == "host" and state.connected then
                 ImGui.Separator()
@@ -549,7 +601,7 @@ local function drawUI()
         end
 
         if ImGui.BeginTabItem("Debug") then
-            debuglab.drawTab(puppets, state, sync, appearance, world, combat)
+            debuglab.drawTab(puppets, state, sync, appearance, world, combat, npcs)
             ImGui.EndTabItem()
         end
 
@@ -569,19 +621,20 @@ registerForEvent("onInit", function()
         end
     end
     state.ready = true
-    print("[NightLink] v1.0.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    print("[NightLink] v1.2.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
 end)
 
 registerForEvent("onOverlayOpen", function() ui.open = true end)
 registerForEvent("onOverlayClose", function() ui.open = false end)
 registerForEvent("onDraw", function()
     drawUI()
-    hud.draw(state, ui.name, sync.peers, state.clock, state.localHp or 100.0, world.lastStars or 0, state.localInVehicle == true, combat.downed, cyberware.incomingHack)
+    hud.draw(state, ui.name, sync.peers, state.clock, state.localHp or 100.0, world.lastOwnStars or 0, state.localInVehicle == true, combat.downed, cyberware.incomingHack, state.lastDt or 0.016)
 end)
 
 registerForEvent("onUpdate", function(dt)
     if not state.ready then return end
     local t0 = os.clock()
+    state.lastDt = dt or 0.016
     state.clock = state.clock + (dt or 0)
 
     local pre = isPreGame()
@@ -607,7 +660,9 @@ registerForEvent("onUpdate", function(dt)
         appearance = appearance,
         cyberware = cyberware,
         combat = combat,
+        hud = hud,
         localId = state.localId,
+        localName = ui.name,
         peerCount = state.peerCount,
     }
     local okP, batch = pcall(NightLink_Poll)
@@ -660,10 +715,10 @@ registerForEvent("onUpdate", function(dt)
         world.tick(dt, state.clock, isHost, state.connected)
         scenes.tick(dt, state.clock, isHost, state.connected)
         appearance.tick(dt, state.connected)
-        cyberware.tick(dt, state.connected)
-        combat.tick(dt, state.connected, state.lastWeapon, sync.peers, nil, npcs.mirrors)
+        cyberware.tick(dt, state.connected, sync.peers, puppets, npcs, combat.friendlyFire)
+        combat.tick(dt, state.connected, state.lastWeapon, sync.peers, nil, npcs.mirrors, hud, state.localId, ui.name)
         debuglab.tick(dt, state.clock, puppets)
-        puppets.update(dt, state.clock, ui.interpDelayMs)
+        puppets.update(dt, state.clock, ui.interpDelayMs, vehicles)
         vehicles.update(dt, state.clock)
         npcs.update(dt, state.clock)
     end

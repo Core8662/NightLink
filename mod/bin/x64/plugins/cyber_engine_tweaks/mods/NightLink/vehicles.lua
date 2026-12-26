@@ -1,9 +1,9 @@
--- NightLink v0.2 - Vehicle sync (Codeware DynamicEntitySystem).
+-- NightLink v1.2.0 - Vehicle sync (Codeware DynamicEntitySystem) with quaternion slerp, lights/horn/destruction, and clean passenger exit.
 
 local M = {}
 
 M.TAG = "nightlink_vehicle"
-M.vehicles = {} -- [peerId] = { id, rec, x, y, z, rx, ry, rz, rw, tx, ty, tz, trx, try, trz, trw, vx, vy, vz, flags, lastAt }
+M.vehicles = {} -- [peerId] = { id, rec, x, y, z, rx, ry, rz, rw, tx, ty, tz, trx, try, trz, trw, vx, vy, vz, flags, lastAppliedFlags, yaw, lastAt }
 M.wasMounted = false
 M.lastRec = ""
 M.ridePeerId = nil -- when riding as a passenger inside a peer's synced vehicle
@@ -29,9 +29,27 @@ local function quatToYawDeg(x, y, z, w)
     return math.deg(math.atan2(siny, cosy))
 end
 
-local function lerpAngleDeg(a, b, t)
-    local diff = ((b - a + 540.0) % 360.0) - 180.0
-    return a + diff * t
+local function slerpQuat(ax, ay, az, aw, bx, by, bz, bw, t)
+    local dot = ax * bx + ay * by + az * bz + aw * bw
+    if dot < 0.0 then
+        bx, by, bz, bw = -bx, -by, -bz, -bw
+        dot = -dot
+    end
+    if dot > 0.9995 then
+        local rx = ax + (bx - ax) * t
+        local ry = ay + (by - ay) * t
+        local rz = az + (bz - az) * t
+        local rw = aw + (bw - aw) * t
+        local inv = 1.0 / math.max(1e-6, math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw))
+        return rx * inv, ry * inv, rz * inv, rw * inv
+    end
+    if dot > 1.0 then dot = 1.0 end
+    local theta0 = math.acos(dot)
+    local sinTheta0 = math.sin(theta0)
+    local theta = theta0 * t
+    local s0 = math.cos(theta) - dot * math.sin(theta) / sinTheta0
+    local s1 = math.sin(theta) / sinTheta0
+    return ax * s0 + bx * s1, ay * s0 + by * s1, az * s0 + bz * s1, aw * s0 + bw * s1
 end
 
 function M.despawn(peerId)
@@ -82,7 +100,8 @@ function M.spawn(peerId, rec, x, y, z, rx, ry, rz, rw)
         tx = x or 0, ty = y or 0, tz = z or 0,
         trx = rx or 0, try = ry or 0, trz = rz or 0, trw = rw or 1,
         vx = 0, vy = 0, vz = 0,
-        flags = 1, lastAt = 0,
+        yaw = quatToYawDeg(rx or 0, ry or 0, rz or 0, rw or 1),
+        flags = 1, lastAppliedFlags = -1, lastAt = 0,
     }
     return true
 end
@@ -146,8 +165,26 @@ function M.enterPassenger(peerId)
 end
 
 function M.exitPassenger()
+    local pid = M.ridePeerId
+    local v = pid and M.vehicles[pid]
     M.ridePeerId = nil
     M.rideMounted = false
+    pcall(function() NightLinkBridge.UnmountVehiclePassenger() end)
+    -- Place player safely beside right-side car door (never inside geometry)
+    if v then
+        local player = Game.GetPlayer()
+        if player then
+            local yaw = v.yaw or quatToYawDeg(v.rx, v.ry, v.rz, v.rw)
+            local rad = math.rad(yaw)
+            local rx, ry = math.cos(rad), math.sin(rad)
+            local ex = (v.x or 0) + rx * 2.2
+            local ey = (v.y or 0) + ry * 2.2
+            local ez = (v.z or 0) + 0.35
+            pcall(function()
+                Game.GetTeleportationFacility():Teleport(player, Vector4.new(ex, ey, ez, 1), EulerAngles.new(0, 0, yaw))
+            end)
+        end
+    end
 end
 
 function M.update(dt, now)
@@ -165,24 +202,39 @@ function M.update(dt, now)
             local dx, dy, dz = gx - v.x, gy - v.y, gz - v.z
             if (dx * dx + dy * dy + dz * dz) > 900.0 then
                 v.x, v.y, v.z = gx, gy, gz
+                v.rx, v.ry, v.rz, v.rw = v.trx, v.try, v.trz, v.trw
             else
                 v.x = v.x + dx * alpha
                 v.y = v.y + dy * alpha
                 v.z = v.z + dz * alpha
+                v.rx, v.ry, v.rz, v.rw = slerpQuat(v.rx, v.ry, v.rz, v.rw, v.trx, v.try, v.trz, v.trw, alpha)
             end
-            local curYaw = quatToYawDeg(v.rx, v.ry, v.rz, v.rw)
-            local tgtYaw = quatToYawDeg(v.trx, v.try, v.trz, v.trw)
-            local yaw = lerpAngleDeg(curYaw, tgtYaw, alpha)
-            v.rx, v.ry, v.rz, v.rw = v.trx, v.try, v.trz, v.trw
-            pcall(function()
-                tp:Teleport(ent, Vector4.new(v.x, v.y, v.z, 1), EulerAngles.new(0, 0, yaw))
+            local yaw = quatToYawDeg(v.rx, v.ry, v.rz, v.rw)
+            v.yaw = yaw
+
+            local okWt = pcall(function()
+                local wt = WorldTransform.new()
+                wt:SetPosition(Vector4.new(v.x, v.y, v.z, 1))
+                wt:SetOrientation(Quaternion.new(v.rx, v.ry, v.rz, v.rw))
+                ent:SetWorldTransform(wt)
             end)
+            if not okWt then
+                pcall(function()
+                    tp:Teleport(ent, Vector4.new(v.x, v.y, v.z, 1), EulerAngles.new(0, 0, yaw))
+                end)
+            end
+
+            -- Sync headlights, horn, and destroyed state
+            if v.flags ~= v.lastAppliedFlags then
+                v.lastAppliedFlags = v.flags
+                pcall(function() NightLinkBridge.ApplyVehicleFlags(ent, v.flags or 1) end)
+            end
 
             -- Fallback follow offset only when real cabin mounting wasn't available
             if M.ridePeerId == pid and not M.rideMounted then
                 local player = Game.GetPlayer()
                 if player then
-                    local rad = math.rad(yaw + 90.0)
+                    local rad = math.rad(yaw)
                     local px = v.x + math.cos(rad) * 0.65
                     local py = v.y + math.sin(rad) * 0.65
                     local pz = v.z + 0.55

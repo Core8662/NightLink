@@ -1,9 +1,10 @@
--- NightLink v0.2 - Weapon fire sync, configurable friendly fire, and Downed/Revive co-op loop.
+-- NightLink v1.2.0 - Weapon fire sync, headshot detection, PvP scoreboard, and Downed/Revive co-op loop.
 
 local M = {}
 
 M.friendlyFire = false
 M.downed = false
+M.showScoreboard = false
 M.lastAmmo = -1
 M.lastStamina = 100.0
 M.lastGrenades = -1
@@ -12,6 +13,48 @@ M.shotTimer = 0
 M.REVIVE_RANGE = 4.0
 M.BASE_SHOT_DAMAGE = 12.0
 M.BASE_MELEE_DAMAGE = 18.0
+M.HEADSHOT_MULT = 1.6
+M.lastAttackerId = -1
+M.lastAttackerWeapon = ""
+M.lastAttackerHeadshot = false
+M.stats = {} -- [key] = { name, downs, revives, damage }
+
+local function ensureStat(key, name)
+    local k = tostring(key)
+    if not M.stats[k] then
+        M.stats[k] = { name = name or ("Player " .. k), downs = 0, revives = 0, damage = 0.0 }
+    elseif name and name ~= "" then
+        M.stats[k].name = name
+    end
+    return M.stats[k]
+end
+
+function M.recordDamage(key, name, dmg)
+    local s = ensureStat(key, name)
+    s.damage = s.damage + (tonumber(dmg) or 0)
+end
+
+function M.recordDown(key, name)
+    local s = ensureStat(key, name)
+    s.downs = s.downs + 1
+end
+
+function M.recordRevive(key, name)
+    local s = ensureStat(key, name)
+    s.revives = s.revives + 1
+end
+
+function M.resetStats()
+    M.stats = {}
+end
+
+function M.shortWeaponName(rec)
+    if not rec or rec == "" or rec == "none" then return "Weapon" end
+    local s = tostring(rec):gsub("^Items%.", ""):gsub("^Preset_", ""):gsub("_Default$", "")
+    local under = string.find(s, "_", 1, true)
+    if under and under > 2 then s = string.sub(s, 1, under - 1) end
+    return s
+end
 
 local function getAmmoInMag(player)
     local ok, ammo = pcall(function()
@@ -24,30 +67,44 @@ local function getAmmoInMag(player)
     return (ok and tonumber(ammo)) or -1
 end
 
--- Simple crosshair cone check against remote puppets within 80 m.
+-- Crosshair cone check against remote puppets within 80 m, distinguishing headshot (p.z + 1.55) vs bodyshot (p.z + 1.1).
 local function findAimedPeer(player, peers)
     local okCam, cam = pcall(function() return Game.GetCameraSystem():GetActiveCameraForward() end)
     local okPos, pPos = pcall(function() return player:GetWorldPosition() end)
-    if not (okCam and cam and okPos and pPos) then return -1 end
+    if not (okCam and cam and okPos and pPos) then return -1, false end
 
     local bestPeer = -1
-    local bestDot = 0.992 -- ~7 degree cone
+    local bestDot = 0.992 -- ~7 degree body cone
+    local bestHeadshot = false
     for pid, p in pairs(peers) do
         if p.hasState then
             local dx = p.x - pPos.x
             local dy = p.y - pPos.y
-            local dz = (p.z + 1.1) - (pPos.z + 1.5)
-            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist > 0.5 and dist <= 80.0 then
-                local dot = (dx * cam.x + dy * cam.y + dz * cam.z) / dist
-                if dot > bestDot then
-                    bestDot = dot
+            -- Head check (p.z + 1.55, tighter ~4.8 deg cone)
+            local hdz = (p.z + 1.55) - (pPos.z + 1.5)
+            local hdist = math.sqrt(dx * dx + dy * dy + hdz * hdz)
+            if hdist > 0.5 and hdist <= 80.0 then
+                local hdot = (dx * cam.x + dy * cam.y + hdz * cam.z) / hdist
+                if hdot > 0.9965 and hdot > bestDot then
+                    bestDot = hdot
                     bestPeer = pid
+                    bestHeadshot = true
+                end
+            end
+            -- Body check (p.z + 1.1)
+            local bdz = (p.z + 1.1) - (pPos.z + 1.5)
+            local bdist = math.sqrt(dx * dx + dy * dy + bdz * bdz)
+            if bdist > 0.5 and bdist <= 80.0 then
+                local bdot = (dx * cam.x + dy * cam.y + bdz * cam.z) / bdist
+                if bdot > bestDot then
+                    bestDot = bdot
+                    bestPeer = pid
+                    bestHeadshot = false
                 end
             end
         end
     end
-    return bestPeer
+    return bestPeer, bestHeadshot
 end
 
 local function findAimedNpc(player, npcMirrors)
@@ -74,7 +131,7 @@ local function findAimedNpc(player, npcMirrors)
     return bestOwner, bestNetId
 end
 
-function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors)
+function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors, hud, localId, localName)
     if not connected then
         M.lastAmmo = -1
         M.lastWeaponRec = ""
@@ -96,7 +153,8 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
     if not M.downed and hp <= 2.0 then
         M.downed = true
         pcall(function() NightLinkBridge.HealToPct(2.0) end)
-        pcall(NightLink_SendEvent, "downed", "1")
+        local downPayload = string.format("1|%d|%s|%d", M.lastAttackerId or -1, M.lastAttackerWeapon or "", M.lastAttackerHeadshot and 1 or 0)
+        pcall(NightLink_SendEvent, "downed", downPayload)
         if onDownedChanged then onDownedChanged(true) end
     elseif M.downed and hp > 10.0 then
         M.downed = false
@@ -118,13 +176,18 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
 
     local ammo = getAmmoInMag(player)
     if M.lastAmmo >= 0 and ammo >= 0 and ammo < M.lastAmmo then
-        local hitPeer = findAimedPeer(player, peers)
-        local payload = string.format("%s|%d|%.1f", currentWeapon ~= "" and currentWeapon or "none", hitPeer, M.BASE_SHOT_DAMAGE)
+        local hitPeer, isHeadshot = findAimedPeer(player, peers)
+        local dmg = isHeadshot and (M.BASE_SHOT_DAMAGE * M.HEADSHOT_MULT) or M.BASE_SHOT_DAMAGE
+        local payload = string.format("%s|%d|%.1f|%d", currentWeapon ~= "" and currentWeapon or "none", hitPeer, dmg, isHeadshot and 1 or 0)
         pcall(NightLink_SendEvent, "shot", payload)
-        if hitPeer < 0 and npcMirrors then
+        if hitPeer >= 0 and M.friendlyFire then
+            if hud and hud.triggerHitmarker then hud.triggerHitmarker(dmg, isHeadshot) end
+            M.recordDamage(localId or 0, localName or "You", dmg)
+        elseif hitPeer < 0 and npcMirrors then
             local npcOwner, npcNetId = findAimedNpc(player, npcMirrors)
             if npcOwner ~= nil and npcNetId ~= nil then
                 pcall(NightLink_SendEvent, "npc_hit", string.format("%d|%d|%.1f", npcOwner, npcNetId, M.BASE_SHOT_DAMAGE))
+                if hud and hud.triggerHitmarker then hud.triggerHitmarker(M.BASE_SHOT_DAMAGE, false) end
             end
         end
     end
@@ -142,12 +205,17 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
             end
         end
         if M.lastStamina - s >= 6.0 and isMelee then
-            local hitPeer = findAimedPeer(player, peers)
-            pcall(NightLink_SendEvent, "melee", string.format("%s|%d|%.1f", currentWeapon, hitPeer, M.BASE_MELEE_DAMAGE))
-            if hitPeer < 0 and npcMirrors then
+            local hitPeer, isHeadshot = findAimedPeer(player, peers)
+            local mdmg = isHeadshot and (M.BASE_MELEE_DAMAGE * M.HEADSHOT_MULT) or M.BASE_MELEE_DAMAGE
+            pcall(NightLink_SendEvent, "melee", string.format("%s|%d|%.1f|%d", currentWeapon, hitPeer, mdmg, isHeadshot and 1 or 0))
+            if hitPeer >= 0 and M.friendlyFire then
+                if hud and hud.triggerHitmarker then hud.triggerHitmarker(mdmg, isHeadshot) end
+                M.recordDamage(localId or 0, localName or "You", mdmg)
+            elseif hitPeer < 0 and npcMirrors then
                 local npcOwner, npcNetId = findAimedNpc(player, npcMirrors)
                 if npcOwner ~= nil and npcNetId ~= nil then
                     pcall(NightLink_SendEvent, "npc_hit", string.format("%d|%d|%.1f", npcOwner, npcNetId, M.BASE_MELEE_DAMAGE))
+                    if hud and hud.triggerHitmarker then hud.triggerHitmarker(M.BASE_MELEE_DAMAGE, false) end
                 end
             end
         end
@@ -167,9 +235,12 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
     end
 end
 
-local function applyNonLethalPvpDamage(dmg)
+local function applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
     local player = Game.GetPlayer()
     if not player or not dmg or dmg <= 0 then return end
+    M.lastAttackerId = shooterId or -1
+    M.lastAttackerWeapon = weaponRec or ""
+    M.lastAttackerHeadshot = (isHeadshot == true)
     local pools = Game.GetStatPoolsSystem()
     local eid = player:GetEntityID()
     local okHp, hp = pcall(function()
@@ -192,11 +263,12 @@ local function applyNonLethalPvpDamage(dmg)
         pcall(function()
             pools:RequestSettingStatPoolValue(eid, gamedataStatPoolType.Health, 2.0, nil, true)
         end)
-        pcall(NightLink_SendEvent, "downed", "1")
+        local downPayload = string.format("1|%d|%s|%d", M.lastAttackerId or -1, M.lastAttackerWeapon or "", M.lastAttackerHeadshot and 1 or 0)
+        pcall(NightLink_SendEvent, "downed", downPayload)
     end
 end
 
-function M.handleMelee(shooterId, payload, localId, puppets)
+function M.handleMelee(shooterId, payload, localId, puppets, shooterName)
     local parts = {}
     local start = 1
     while true do
@@ -205,8 +277,13 @@ function M.handleMelee(shooterId, payload, localId, puppets)
         table.insert(parts, string.sub(payload, start, idx - 1))
         start = idx + 1
     end
+    local weaponRec = parts[1] or ""
     local hitPeer = tonumber(parts[2]) or -1
     local dmg = tonumber(parts[3]) or M.BASE_MELEE_DAMAGE
+    local isHeadshot = (parts[4] == "1")
+    if hitPeer >= 0 and shooterId ~= nil and dmg > 0 then
+        M.recordDamage(shooterId, shooterName, dmg)
+    end
     if puppets and hitPeer >= 0 and hitPeer ~= localId then
         local hp = puppets.puppets[hitPeer]
         if hp and hp.id then
@@ -215,7 +292,7 @@ function M.handleMelee(shooterId, payload, localId, puppets)
         end
     end
     if M.friendlyFire and hitPeer == localId and dmg > 0 then
-        applyNonLethalPvpDamage(dmg)
+        applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
     end
 end
 
@@ -246,7 +323,7 @@ function M.handleNpcHit(payload, localId)
     end
 end
 
-function M.handleShot(shooterId, payload, localId, puppets)
+function M.handleShot(shooterId, payload, localId, puppets, shooterName)
     local parts = {}
     local start = 1
     while true do
@@ -258,8 +335,13 @@ function M.handleShot(shooterId, payload, localId, puppets)
         table.insert(parts, string.sub(payload, start, idx - 1))
         start = idx + 1
     end
+    local weaponRec = parts[1] or ""
     local hitPeer = tonumber(parts[2]) or -1
     local dmg = tonumber(parts[3]) or M.BASE_SHOT_DAMAGE
+    local isHeadshot = (parts[4] == "1")
+    if hitPeer >= 0 and shooterId ~= nil and dmg > 0 then
+        M.recordDamage(shooterId, shooterName, dmg)
+    end
 
     -- Visual cue on shooter's equipped weapon entity (fallback to puppet entity)
     if puppets and shooterId then
@@ -298,7 +380,7 @@ function M.handleShot(shooterId, payload, localId, puppets)
 
     -- Friendly fire / PvP damage on local player (clamped at 2% to enter Downed cleanly)
     if M.friendlyFire and hitPeer == localId and dmg > 0 then
-        applyNonLethalPvpDamage(dmg)
+        applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
     end
 end
 

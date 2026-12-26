@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,7 +77,7 @@ int main(int argc, char** argv) {
     }
 
     const char* mode = useRelay ? "RELAY (room NC77)" : "DIRECT IP";
-    std::printf("=== NightLink v1.1.0 Test Suite [%s, port %u] ===\n", mode, port);
+    std::printf("=== NightLink v1.2.0 Test Suite [%s, port %u] ===\n", mode, port);
 
     nightlink::NetCore host, guestA, guestB;
     std::vector<std::string> hMsgs, aMsgs, bMsgs;
@@ -123,7 +124,7 @@ int main(int argc, char** argv) {
                      host.GetStatus().c_str(), guestA.GetStatus().c_str(), guestB.GetStatus().c_str());
         return 1;
     }
-    std::printf("PASS 1/10: Handshake & PeerJoin relay (HostV, GuestA, GuestB)\n");
+    std::printf("PASS 1/14: Handshake & PeerJoin relay (HostV, GuestA, GuestB)\n");
 
     // 2. Player State Sync relay
     nightlink::StateData stA{-150.0f, 240.0f, 18.5f, -45.0f, 0.0f, 0.0f, -3.5f, 0.0f, 9, 88.0f};
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: State relay failed\n");
         return 1;
     }
-    std::printf("PASS 2/10: Player state sync relay (GuestA -> Host & GuestB)\n");
+    std::printf("PASS 2/14: Player state sync relay (GuestA -> Host & GuestB)\n");
 
     // 3. Vehicle State Sync (PKT_VEHICLE)
     nightlink::VehicleData vh{"Vehicle.v_sport2_quadra_type66_player", 10.0f, 20.0f, 30.0f, 0.0f, 0.0f, 0.7071f, 0.7071f, 12.5f, 0.0f, 0.0f, 3};
@@ -151,7 +152,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: Vehicle sync relay failed\n");
         return 1;
     }
-    std::printf("PASS 3/10: Vehicle state sync (Host -> A/B, GuestA -> Host/B)\n");
+    std::printf("PASS 3/14: Vehicle state sync (Host -> A/B, GuestA -> Host/B)\n");
 
     // 4. Batched NPC & Boss Health Sync (PKT_NPC_BATCH)
     std::string batch = "101,Character.main_boss_adam_smasher,12.5,24.0,18.0,90.0,64,5;"
@@ -166,7 +167,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: NPC batch sync failed\n");
         return 1;
     }
-    std::printf("PASS 4/10: Batched NPC & Boss HP sync (PKT_NPC_BATCH)\n");
+    std::printf("PASS 4/14: Batched NPC & Boss HP sync (PKT_NPC_BATCH)\n");
 
     // 5. Reliable M2/M3 Events (look, shot, qfact, vote_start, vote_cast, downed, revive, chat)
     guestA.SendEvent("look", "F|Items.Jacket_06_old_01,Items.FormalPants_02_basic_01");
@@ -193,7 +194,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: Reliable M2/M3 event relay failed\n");
         return 1;
     }
-    std::printf("PASS 5/10: Reliable M2/M3 events (look, shot, qfact, vote, downed, revive, chat)\n");
+    std::printf("PASS 5/14: Reliable M2/M3 events (look, shot, qfact, vote, downed, revive, chat)\n");
 
     // 6. Native Spatial Voice (PKT_VOICE) + G.711 mu-law round-trip & rolloff
     std::atomic<int> hostVoiceRx{0}, bVoiceRx{0};
@@ -224,7 +225,7 @@ int main(int argc, char** argv) {
                      hostVoiceRx.load(), bVoiceRx.load());
         return 1;
     }
-    std::printf("PASS 6/10: Spatial UDP voice relay & G.711 mu-law fidelity (PKT_VOICE)\n");
+    std::printf("PASS 6/14: Spatial UDP voice relay & G.711 mu-law fidelity (PKT_VOICE)\n");
 
     // 7. Milestone 4/5 World & Story Events (npc_hit, heat, device, bd, skip_vote)
     guestA.SendEvent("npc_hit", "0|101|25.0");
@@ -242,7 +243,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: M4/M5 story/world events failed\n");
         return 1;
     }
-    std::printf("PASS 7/10: M4/M5 story & world events (npc_hit, heat, device, bd, skip_vote)\n");
+    std::printf("PASS 7/14: M4/M5 story & world events (npc_hit, heat, device, bd, skip_vote)\n");
 
     // 8. Deterministic C++ Snapshot Interpolation Buffer (midpoint + 350->10 yaw wraparound)
     nightlink::StateData s0{0.0f, 0.0f, 0.0f, 350.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 100.0f};
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
                      mid.c_str(), liveInterp.c_str());
         return 1;
     }
-    std::printf("PASS 8/10: C++ snapshot interpolation buffer (midpoint + shortest-arc yaw wrap)\n");
+    std::printf("PASS 8/14: C++ snapshot interpolation buffer (midpoint + shortest-arc yaw wrap)\n");
 
     // 9. Reliable v1.1.0 Cyberware, Quickhack, Melee, Grenade & Independent Wanted Stars
     guestA.SendEvent("cw", "sandevistan|1");
@@ -274,9 +275,40 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: v1.1.0 combat/cyberware/stars events failed\n");
         return 1;
     }
-    std::printf("PASS 9/10: v1.1.0 cyberware, quickhack, melee, grenade & independent stars events\n");
+    std::printf("PASS 9/14: v1.1.0 cyberware, quickhack, melee, grenade & independent stars events\n");
 
-    // 10. Clean Disconnect relay
+    // 10. Reliable v1.2.0 Prop Break, Teleport Bring, Debug Heal & Device Sync
+    guestA.SendEvent("prop_break", "exp|12345|10.50|-20.25|18.00|1");
+    host.SendEvent("tp_bring", "1|-120.0|215.5|18.0|90.0");
+    host.SendEvent("dbg_heal", "1");
+    host.SendEvent("device", "dev|98765|1");
+    if (!WaitFor3(2500, [&]() {
+        return HasExact(hMsgs, "E|1|prop_break|exp|12345|10.50|-20.25|18.00|1") &&
+               HasExact(bMsgs, "E|1|prop_break|exp|12345|10.50|-20.25|18.00|1") &&
+               HasExact(aMsgs, "E|0|tp_bring|1|-120.0|215.5|18.0|90.0") &&
+               HasExact(aMsgs, "E|0|dbg_heal|1") &&
+               HasExact(bMsgs, "E|0|device|dev|98765|1");
+    }, host, guestA, guestB, hMsgs, aMsgs, bMsgs)) {
+        std::fprintf(stderr, "FAIL: v1.2.0 prop_break/tp_bring/dbg_heal/device events failed\n");
+        return 1;
+    }
+    std::printf("PASS 10/14: Reliable v1.2.0 events (prop_break, tp_bring, dbg_heal, device)\n");
+
+    // 11. Network Telemetry & Out-of-Order Interpolation Resilience
+    std::string statsStr = host.GetNetStats();
+    nightlink::StateData oooOld{1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 100.0f};
+    nightlink::StateData oooNew{20.0f, 0.0f, 0.0f, 90.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0, 100.0f};
+    host.InjectStateSampleForTest(88, 2000, oooNew);
+    host.InjectStateSampleForTest(88, 1900, oooOld); // out-of-order timestamp clamped safely
+    std::string oooRes = host.InterpolateAtForTest(88, 2050);
+    if (statsStr.empty() || statsStr.find('|') == std::string::npos || oooRes.empty()) {
+        std::fprintf(stderr, "FAIL: Telemetry/out-of-order check failed (stats='%s', ooo='%s')\n",
+                     statsStr.c_str(), oooRes.c_str());
+        return 1;
+    }
+    std::printf("PASS 11/14: Network telemetry (%s) & out-of-order state resilience\n", statsStr.c_str());
+
+    // 12. Clean Disconnect relay
     guestA.Disconnect();
     if (!WaitFor3(2500, [&]() {
         return HasPrefix(hMsgs, "L|1|") && HasPrefix(bMsgs, "L|1|");
@@ -284,10 +316,139 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: Disconnect relay failed\n");
         return 1;
     }
-    std::printf("PASS 10/10: Clean disconnect relay (GuestA -> Host & GuestB)\n");
+    std::printf("PASS 12/14: Clean disconnect relay (GuestA -> Host & GuestB)\n");
 
     guestB.Disconnect();
     host.Disconnect();
-    std::printf("ALL 10/10 %s TESTS PASSED\n", mode);
+
+    // 13. Room Password / PIN Rejection & Acceptance
+    {
+        uint16_t pPort = useRelay ? port : static_cast<uint16_t>(port + 1);
+        nightlink::NetCore pHost, pBad, pGood;
+        std::vector<std::string> phm, pbm, pgm;
+        pHost.SetRoomPassword("2077");
+        pBad.SetRoomPassword("0000");
+        pGood.SetRoomPassword("2077");
+
+        std::string phr = useRelay
+            ? pHost.HostViaRelay("127.0.0.1", pPort, "LOCK77", "LockHost")
+            : pHost.Host(pPort, "LockHost");
+        if (phr != "ok") {
+            std::fprintf(stderr, "FAIL: Password host start failed: %s\n", phr.c_str());
+            return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(useRelay ? 120 : 20));
+
+        if (useRelay) pBad.JoinViaRelay("127.0.0.1", pPort, "LOCK77", "Intruder");
+        else pBad.Join("127.0.0.1", pPort, "Intruder");
+
+        bool rejected = WaitFor3(2500, [&]() {
+            return HasExact(pbm, "L|0|bad_password");
+        }, pHost, pBad, pGood, phm, pbm, pgm);
+        if (!rejected) {
+            std::fprintf(stderr, "FAIL: Wrong password was not rejected (badStatus=%s)\n",
+                         pBad.GetStatus().c_str());
+            return 1;
+        }
+
+        if (useRelay) pGood.JoinViaRelay("127.0.0.1", pPort, "LOCK77", "Authorized");
+        else pGood.Join("127.0.0.1", pPort, "Authorized");
+
+        bool accepted = WaitFor3(3500, [&]() {
+            return HasExact(phm, "J|1|Authorized") && HasExact(pgm, "J|0|LockHost");
+        }, pHost, pBad, pGood, phm, pbm, pgm);
+        if (!accepted) {
+            std::fprintf(stderr, "FAIL: Correct password was not accepted (goodStatus=%s)\n",
+                         pGood.GetStatus().c_str());
+            return 1;
+        }
+        pBad.Disconnect();
+        pGood.Disconnect();
+        pHost.Disconnect();
+    }
+    std::printf("PASS 13/14: Room password/PIN rejection & acceptance\n");
+
+    // 14. 8-Player Simultaneous Stress Test (Host + 7 Clients)
+    {
+        uint16_t sPort = useRelay ? port : static_cast<uint16_t>(port + 2);
+        nightlink::NetCore sHost;
+        std::vector<std::unique_ptr<nightlink::NetCore>> clients;
+        std::vector<std::string> shMsgs;
+        std::vector<std::vector<std::string>> scMsgs(7);
+
+        std::string shr = useRelay
+            ? sHost.HostViaRelay("127.0.0.1", sPort, "SQUAD8", "SquadLead")
+            : sHost.Host(sPort, "SquadLead");
+        if (shr != "ok") {
+            std::fprintf(stderr, "FAIL: 8-player stress host start failed: %s\n", shr.c_str());
+            return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(useRelay ? 120 : 20));
+
+        for (int i = 0; i < 7; ++i) {
+            auto c = std::make_unique<nightlink::NetCore>();
+            std::string cname = "Merc" + std::to_string(i + 1);
+            std::string cr = useRelay
+                ? c->JoinViaRelay("127.0.0.1", sPort, "SQUAD8", cname)
+                : c->Join("127.0.0.1", sPort, cname);
+            if (cr != "ok") {
+                std::fprintf(stderr, "FAIL: 8-player client %d join failed: %s\n", i + 1, cr.c_str());
+                return 1;
+            }
+            clients.push_back(std::move(c));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        bool allJoined = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            DrainInto(sHost, shMsgs);
+            int joinedCount = 0;
+            for (int i = 0; i < 7; ++i) {
+                DrainInto(*clients[i], scMsgs[i]);
+                if (HasExact(scMsgs[i], "J|0|SquadLead")) joinedCount++;
+            }
+            if (joinedCount == 7 && sHost.GetStatus().find("|7|") != std::string::npos) {
+                allJoined = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (!allJoined) {
+            std::fprintf(stderr, "FAIL: 8-player stress join timed out (host=%s)\n", sHost.GetStatus().c_str());
+            return 1;
+        }
+
+        for (int i = 0; i < 7; ++i) {
+            nightlink::StateData st{static_cast<float>(i * 10), 5.0f, 18.0f, 45.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0, 100.0f};
+            clients[i]->SendState(st);
+        }
+        sHost.SendEvent("chat", "squad8_ready");
+
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        bool broadcastOk = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            DrainInto(sHost, shMsgs);
+            int gotChat = 0;
+            for (int i = 0; i < 7; ++i) {
+                DrainInto(*clients[i], scMsgs[i]);
+                if (HasExact(scMsgs[i], "E|0|chat|squad8_ready")) gotChat++;
+            }
+            if (gotChat == 7) {
+                broadcastOk = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        for (auto& c : clients) c->Disconnect();
+        sHost.Disconnect();
+        if (!broadcastOk) {
+            std::fprintf(stderr, "FAIL: 8-player stress broadcast failed\n");
+            return 1;
+        }
+    }
+    std::printf("PASS 14/14: 8-player simultaneous stress test (Host + 7 clients)\n");
+
+    std::printf("ALL 14/14 %s TESTS PASSED\n", mode);
     return 0;
 }

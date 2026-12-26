@@ -1,64 +1,66 @@
-# NightLink Co-op `v1.1.0`
+# NightLink Co-op `v1.2.0`
 
-A from-scratch, **MIT-licensed**, **zero-Steam / zero-Epic / zero-telemetry** multiplayer co-op mod for **Cyberpunk 2077 Patch 2.51** (`3.0.88.65183`), complete with a standalone Rust UDP room relay, native WinMM spatial voice chat, compiled Windows GUI installer (`NightLink_Installer.exe`), and automated release packager.
+A from-scratch, **MIT-licensed**, **zero-Steam / zero-Epic / zero-telemetry** multiplayer co-op mod for **Cyberpunk 2077 Patch 2.51** (`3.0.88.65183`), complete with a standalone Rust UDP room relay, native WinMM spatial voice chat, Windows GUI installer (`NightLink_Installer.exe`), automated release packager, and GitHub Actions Windows CI.
 
 ## Live-Verified Status (Patch 2.51)
-- **Zero Steam / Zero Epic / Zero Telemetry:** Pure C++20 WinSock2 UDP (`NightLink.dll`, protocol `v4`) supporting **Direct IP/LAN/ZeroTier** (`27077`) and **Room-Code Relay** (`nightlink_relay.exe`, `27078`).
-- **Low Overhead:** ~**0.2 ms/frame peak** in-game.
+- **Zero Steam / Zero Epic / Zero Telemetry:** Pure C++20 WinSock2 UDP (`NightLink.dll`, protocol `v5`) supporting **Direct IP/LAN/ZeroTier** (`27077`), **Room-Code Relay** (`nightlink_relay.exe`, `27078`), optional **Room Password / PIN**, **auto-reconnect** (3 retries after >5s heartbeat loss), and live **telemetry** (loss %, TX/RX kbps, jitter ms).
+- **Low Overhead:** ~**0.2–0.3 ms/frame** in-game.
 - **Patch-Resilient Native Plugin:** Uses only **RED4ext's stable RTTI / `CGlobalFunction` API** — **zero hardcoded `Cyberpunk2077.exe` memory offsets**.
 - **Pinned Dependency Compatibility:** Installer pins **`redscript v0.5.32`** (`REDscript 1.0.6` currently fails with `OVERRIDE_RETURN_TYPE_MISMATCH` inside `Codeware 1.23.0`'s `Codeware.Global.reds:42175`).
-- **Automated Tests:** **10/10 Direct-IP** + **10/10 Live Relay (`NC77`)** passing.
+- **Automated Tests:** **14/14 Direct-IP** + **14/14 Live Relay** + **3 Rust Relay unit tests** (including password rejection/acceptance, 8-player simultaneous stress test, `prop_break`/`tp_bring`/`dbg_heal`, and telemetry/out-of-order resilience).
 
-## Features
-- **Remote Player Puppets & Full Combat Animations (`puppets.lua`):**
-  - Spawns non-story combat NPCs (`Character.afterlife_merc_netrunner_wa` / `Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma`) so CP2077 never locks the player's trigger (`NoShootingAtFriendly`).
-  - Full AI neutralization on attach (`moveComponent`, `movePoliciesComponent`, `AIComponent`, `ReactionManager`, `SenseComponent`, `TargetTracker`, `HitReactionComponent`, god mode).
-  - Async seeded-`ItemID` weapon equip (`WeaponRight` + `OwnerType = 1` + weapon-type anim wrappers).
-  - Runtime `EnumInt(...)` combat states (`highLevelState`, `upperBodyState`, `stanceState`, `locomotionMode`), 16-sample C++ snapshot interpolation buffer (1–2 cm accuracy), walking/jogging/running, crouching, aiming, firing VFX (`PushEventToObjAndItems("Shoot")` + `TriggerWeaponEffects`), reloading, jumping (`moveExplorationType.Jump`), and netrunner quickhack casting (`QuickhackAction` + `fx_netrunner_hack`).
-  - Deferred 100 ms `cooldown` on `F → M` gender switches + 3s missing-entity auto-respawn watchdog.
-- **Combat, PvP & Cyberware (`combat.lua`, `cyberware.lua`):**
-  - Firearms, melee swings, grenade cues, Friendly Fire toggle (`AIA_Hostile` attitude when ON), non-lethal **DOWNED (2%) → Revive (50%)**, 60 Hz PvP mode, and tunable interpolation buffer (`20–150 ms`).
-  - Sandevistan & Optical Camo sync; PvP quickhack **2.0s upload progress bar** + `ui_hacking_start` audio before applying status effects (`Overheat`, `ShortCircuit`, `RebootOptics`, `Contagion`).
-- **Stylized `// NIGHTLINK` Lobby HUD (`hud.lua`):**
-  - Non-interactive angular Cyberpunk overlay positioned below the top-right Current Mission tracker showing all lobby players, segmented HP bars, distance, ping, wanted stars, `[CAR]`/`[DOWNED]` badges, and incoming quickhack upload progress.
-- **Vehicles, NPCs & World (`vehicles.lua`, `npcs.lua`, `world.lua`, `NightLink.reds`):**
-  - 30 Hz vehicle sync + front-right passenger seating (`MountingRequest`).
-  - 10 Hz host-authoritative hostile/boss NPC batching (up to 24), Boss HP bars, local duplicate hiding, and guest→host damage routing (`npc_hit`).
-  - Event-driven **doors** (`DoorControllerPS.SetIsOpened`) and **destructible/exploding props** (`NightLinkPropQueue`, `ExplosiveDevice.Explode`, `GameObject.OnPhysicalDestructionEvent`, 5s dedup TTL, O(1) hash lookup + 2.5 m fallback).
-  - **Independent wanted levels by default** (`[*:N]` badges) with optional shared police heat, time/weather sync, opt-in allow-listed quest fact sync, party dialogue voting, Braindance playback sync, and majority cutscene skip voting.
-- **Voice, Chat & Debug Lab (`VoiceEngine.cpp`, `debuglab.lua`):**
-  - Pure Windows `winmm.lib` 8 kHz G.711 mu-law spatial voice (`3 m → 45 m` rolloff, PTT, volume).
-  - Built-in **Debug** tab: **Bring All Players to Me**, **TP to Nearest Player**, **Heal All (100%)**, **Sync Sunny Noon**, **Clear Wanted**, **Resync Outfit & Weapon**, flat baseplate teleports, Clean Baseplate toggle, and local puppet lab (`#99`).
+## What's New in `v1.2.0`
+- **Destructible Prop, Lift & Hackable Device Sync (`NightLink.reds`, `world.lua`):**
+  - Verified Redscript `0.5.32`-safe `ExplosiveDevice.Explode` and `GameObject.OnHit` (gated by `PhysicalDestructionComponent`) hooks + `NightLinkDeviceQueue` for lifts and hackable devices (`ScriptableDeviceComponentPS.SetDeviceState`, excluding `IsLiftDoor()` echo loops).
+  - Persistent **Prop Sync** and **Lift / Device Sync** toggles in the `World` tab (`config.lua`).
+- **Real 2-Player PvP, 60 Hz Aim Tracking & Automatic Quickhack Scanner Hook (`puppets.lua`, `combat.lua`, `cyberware.lua`, `hud.lua`):**
+  - 60 Hz `LookAtAddEvent` (`RightHand` + `Eyes`) aiming 25 m along each remote peer's networked `(yaw, pitch)` ray.
+  - Automatic scanner quickhack upload capture (`OnStatusEffectApplied` for `Overheat`, `ShortCircuit`, `RebootOptics`, `Contagion`) for synced NPCs and PvP puppets (when Friendly Fire is ON), with clean disconnect/`DOWNED` upload cancellation.
+  - Headshot detection (`1.6x` damage multiplier near `z + 1.55`), crisp center-screen hitmarker + floating damage, fading kill/downed feed (`PlayerA DOWNED PlayerB [Nue]`), and a toggleable **PvP Scoreboard** (Downs / Revives / Damage + Reset Stats) in the `Party` and `Debug` tabs.
+- **3D Overhead Nameplates, Directional Strafing, Vehicle Seating & Puppet Presets (`hud.lua`, `puppets.lua`, `appearance.lua`):**
+  - 3D-to-2D projected overhead nameplates within 60 m (name, HP bar, distance, `[CAR]`/`[DOWNED]` badge; toggleable in `Party` tab).
+  - Local-space velocity projection into `animMotionTableAction` (`3` Forward, `6` Backward, `8` StrafeLeft, `9` StrafeRight) for directional armed strafing.
+  - Clean driver seating animation (`inVehicle`/`seat_front_left`) when remote vehicle exists, cleared cleanly on exit.
+  - 5 selectable non-story combat NPC presets in the `Connect` tab (`Afterlife Netrunner`, `Tyger Claws Merc`, `Militech Soldier`, `Mox Guard`, `Arasaka Agent`) synced in the `look` payload.
+- **Vehicle & NPC Sync Polish (`vehicles.lua`, `npcs.lua`, `debuglab.lua`):**
+  - Vehicle headlights, horn, and destroyed state sync (`flags` bits 1/2/3), quaternion slerp + velocity extrapolation, and clean passenger exit (`UnmountVehiclePassenger` + beside-door teleport).
+  - Mirrored NPCs use `neutralizeMirrorAI` + `SetWorldTransform` + `crowd_locomotion` walking legs, with live `hostActive` / `guestMirrors` counts in the `Debug` tab.
+- **Protocol v5 Hardening, Launcher Diagnostics & CI (`NetCore.cpp`, `relay/src/main.rs`, `nightlink_launcher.py`, `.github/workflows/ci.yml`):**
+  - Optional Room Password / PIN across Direct IP and Relay (`NightLink_SetPassword`), live `NightLink_NetStats()` telemetry in `Debug`, and automatic transient-drop reconnect.
+  - Launcher **Verify Install (SHA-256)** + conflicting mod detector (`ChoomLink`/`CoopNet`), `nightlink_version.txt` marker, **Clean Cache** button, and download progress %.
+  - Automated Windows GitHub Actions CI verifying Rust tests, C++20 14/14 Direct-IP + Live Relay tests, Python syntax, and Patch 2.51 Redscript/offset guardrails.
 
 ## Architecture
 ```text
-plugin/      C++20 RED4ext native plugin (NetCore, VoiceEngine, Main) + net_test & live_bot
-relay/       Zero-dependency Rust UDP room-code relay (port 27078)
+plugin/      C++20 RED4ext native plugin (NetCore, VoiceEngine, Main) + 14-test net_test & live_bot
+relay/       Zero-dependency Rust UDP room-code relay (port 27078, optional room PIN)
 mod/
-  r6/scripts/NightLink/NightLink.reds          Redscript bridge, door & prop hooks
+  r6/scripts/NightLink/NightLink.reds          Redscript bridge, door, device, prop & quickhack hooks
   bin/x64/plugins/cyber_engine_tweaks/mods/    15 CET Lua modules
-launcher/    Python/tkinter installer + compiled NightLink_Installer.exe launcher wrapper
+launcher/    Python/tkinter installer + SHA-256 diagnostics + NightLink_Installer.exe wrapper
 scripts/     build.bat & package_release.ps1
+.github/     Windows CI workflow (ci.yml)
 docs/        ROADMAP.md
 ```
 
 ## Quick Start (Players)
-1. Download and extract `NightLink-v1.1.0-CP2077-2.51.zip` from Releases.
-2. Double-click `launcher\NightLink_Installer.exe` (no Python required) → click **Install / Update All (2.51)**.
-3. Launch Cyberpunk 2077 **2.51**, load a save, open CET → **NightLink Co-op v1.1.0** (`Connect`, `Party`, `World`, `Voice`, `Chat`, `Debug`).
-4. **LAN / Direct IP:** Host clicks **Host Game** (UDP `27077`); friends enter the host's IP and click **Join Game**.
-5. **Room-Code Relay (no port forwarding):** Run `relay\nightlink_relay.exe` (UDP `27078`), enable **Room-Code Relay**, enter the same room code (e.g. `NC77`), and host/join.
+1. Download and extract `NightLink-v1.2.0-CP2077-2.51.zip` from Releases.
+2. Double-click `launcher\NightLink_Installer.exe` (no Python required) → click **Install / Update All (2.51)** (or **Verify Install (SHA-256)** to diagnose an existing setup).
+3. Launch Cyberpunk 2077 **2.51**, load a save, open CET → **NightLink Co-op v1.2.0** (`Connect`, `Party`, `World`, `Voice`, `Chat`, `Debug`).
+4. **LAN / Direct IP:** Host optionally enters a **Room PIN**, picks a **Puppet Preset**, and clicks **Host Game** (UDP `27077`); friends enter the host's IP (and PIN) and click **Join Game**.
+5. **Room-Code Relay (no port forwarding):** Run `relay\nightlink_relay.exe` (UDP `27078`), enable **Room-Code Relay**, enter the same room code (e.g. `NC77`) and optional PIN, and host/join.
 
 ## Building From Source
 Prerequisites: Visual Studio 2022 Build Tools (C++20), Rust (`cargo`), Python 3.12 (+ PyInstaller to rebuild `NightLink_Installer.exe`).
 1. Clone `RED4ext.SDK` into `plugin/vendor/RED4ext.SDK`.
-2. Build, run 10/10 Direct-IP + 10/10 Relay tests, and package:
+2. Build, run 14/14 Direct-IP + 14/14 Live Relay + Rust unit tests, and package:
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
-3. Optional read-only dependency check:
+3. Optional CLI diagnostics:
 ```powershell
 python launcher\nightlink_launcher.py --check
+python launcher\nightlink_launcher.py --verify
 ```
 
 ## License

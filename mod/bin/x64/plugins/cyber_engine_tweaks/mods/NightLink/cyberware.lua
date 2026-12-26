@@ -18,7 +18,7 @@ local QH_EFFECTS = {
     Contagion = "BaseStatusEffect.ContagionPoison",
 }
 
-function M.tick(dt, connected)
+function M.tick(dt, connected, peers, puppets, npcs, friendlyFire)
     if not connected then
         M.lastSandy = false
         M.lastCamo = false
@@ -26,7 +26,55 @@ function M.tick(dt, connected)
         return
     end
 
-    -- Progress active incoming PvP quickhack upload bar before applying effect
+    -- Drain automatic scanner quickhack uploads captured by @wrapMethod(ScriptedPuppet) OnStatusEffectApplied
+    for _ = 1, 6 do
+        local okQ, ev = pcall(function() return NightLinkBridge.PopQuickhackEvent() end)
+        if not (okQ and type(ev) == "string" and ev ~= "") then break end
+        local bar = string.find(ev, "|", 1, true)
+        if bar then
+            local targetHash = tonumber(string.sub(ev, 1, bar - 1)) or 0
+            local prog = string.sub(ev, bar + 1)
+            if targetHash > 0 and prog ~= "" then
+                local routed = false
+                -- 1. Check mirrored NPCs
+                if npcs and npcs.mirrors then
+                    for _, m in pairs(npcs.mirrors) do
+                        if m.id then
+                            local okH, h = pcall(function() return NightLinkBridge.ShortHash(m.id) end)
+                            if okH and h == targetHash then
+                                M.uploadQuickhack(m.owner, m.netId, prog)
+                                routed = true
+                                break
+                            end
+                        end
+                    end
+                end
+                -- 2. Check remote player puppets when Friendly Fire is ON
+                if not routed and friendlyFire and puppets and puppets.puppets then
+                    for peerId, p in pairs(puppets.puppets) do
+                        if p.id then
+                            local okH, h = pcall(function() return NightLinkBridge.ShortHash(p.id) end)
+                            if okH and h == targetHash then
+                                M.uploadQuickhack(peerId, 0, prog)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Progress active incoming PvP quickhack upload bar; cancel cleanly if attacker disconnects or is downed
+    if M.incomingHack then
+        local sid = M.incomingHack.senderId
+        if sid ~= nil and peers then
+            local attacker = peers[sid]
+            if not attacker or attacker.downed then
+                M.incomingHack = nil
+            end
+        end
+    end
     if M.incomingHack then
         M.incomingHack.elapsed = M.incomingHack.elapsed + (dt or 0)
         if M.incomingHack.elapsed >= M.incomingHack.duration then
@@ -85,7 +133,7 @@ function M.uploadQuickhack(ownerId, netId, programName)
     pcall(NightLink_SendEvent, "qh", string.format("%d|%d|%s", ownerId, netId, programName))
 end
 
-function M.handleQuickhack(payload, localId, friendlyFire, pushChat, senderName)
+function M.handleQuickhack(payload, localId, friendlyFire, pushChat, senderName, senderId)
     local parts = {}
     local start = 1
     while true do
@@ -103,6 +151,7 @@ function M.handleQuickhack(payload, localId, friendlyFire, pushChat, senderName)
         M.incomingHack = {
             program = program,
             sender = senderName or "Player",
+            senderId = senderId,
             elapsed = 0.0,
             duration = M.UPLOAD_DURATION,
         }

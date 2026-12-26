@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -44,7 +45,7 @@ from mod_toggle import (
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
 NIGHTLINK_REPO = "Core8662/NightLink"
-NIGHTLINK_VERSION = "v1.1.0"
+NIGHTLINK_VERSION = "v1.2.0"
 if getattr(sys, "frozen", False):
     _EXE_DIR = Path(sys.executable).resolve().parent
     PROJECT_ROOT = _EXE_DIR.parent if (_EXE_DIR.parent / "mod").is_dir() else _EXE_DIR
@@ -306,7 +307,23 @@ def download_file(url: str, dest: Path, log_fn: Callable[[str], None]) -> None:
     log_fn(f"Downloading {dest.name}...")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
-        shutil.copyfileobj(resp, out)
+        total_hdr = resp.headers.get("Content-Length")
+        total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
+        downloaded = 0
+        next_mark = 25
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if total > 0:
+                pct = int((downloaded * 100) / total)
+                if pct >= next_mark:
+                    log_fn(f"  {dest.name}: {pct}% ({downloaded // 1024} / {total // 1024} KB)")
+                    while next_mark <= pct:
+                        next_mark += 25
+    log_fn(f"  Downloaded {dest.name} ({downloaded // 1024} KB)")
 
 
 def extract_zip_with_backup(zip_path: Path, game_dir: Path, backup_dir: Path, log_fn: Callable[[str], None]) -> None:
@@ -325,7 +342,128 @@ def extract_zip_with_backup(zip_path: Path, game_dir: Path, backup_dir: Path, lo
                 shutil.copyfileobj(src, dst)
 
 
-def install_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> None:
+def version_marker_path(game_dir: Path) -> Path:
+    return game_dir / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" / "NightLink" / "nightlink_version.txt"
+
+
+def write_nightlink_version_marker(game_dir: Path, version_tag: str) -> None:
+    marker = version_marker_path(game_dir)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(version_tag.strip() + "\n", encoding="utf-8")
+
+
+def get_installed_nightlink_version(game_dir: Path) -> str:
+    marker = version_marker_path(game_dir)
+    if marker.exists():
+        try:
+            txt = marker.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt:
+                return txt
+        except OSError:
+            pass
+    dll = game_dir / "red4ext" / "plugins" / "NightLink" / "NightLink.dll"
+    return get_pe_version(dll) or "Not installed"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_install_sha256(game_dir: Path, log_fn: Callable[[str], None]) -> bool:
+    log_fn("=== NightLink Diagnostics & SHA-256 Verification ===")
+    issues = 0
+    installed_ver = get_installed_nightlink_version(game_dir)
+    log_fn(f"Installed NightLink version: {installed_ver}")
+
+    for dep in DEPENDENCIES:
+        target = game_dir / dep.detect_rel
+        if not target.exists():
+            log_fn(f"[MISSING] {dep.name}: {dep.detect_rel}")
+            issues += 1
+        else:
+            ver = get_pe_version(target) or "Installed"
+            note = f" (pinned {dep.pinned_tag})" if dep.pinned_tag else ""
+            log_fn(f"[OK] {dep.name}: {ver}{note}")
+
+    if MOD_DIR.exists():
+        checked = 0
+        for src in sorted(MOD_DIR.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(MOD_DIR)
+            dst = game_dir / rel
+            if not dst.exists():
+                log_fn(f"[MISSING] {rel}")
+                issues += 1
+                continue
+            sh_src = sha256_file(src)
+            sh_dst = sha256_file(dst)
+            checked += 1
+            if sh_src != sh_dst:
+                log_fn(f"[MISMATCH] {rel} (installed={sh_dst[:12]}.. expected={sh_src[:12]}..)")
+                issues += 1
+        log_fn(f"Verified {checked} NightLink file(s) against local mod bundle.")
+    else:
+        core_files = [
+            "red4ext/plugins/NightLink/NightLink.dll",
+            "r6/scripts/NightLink/NightLink.reds",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/NightLink/init.lua",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/NightLink/sync.lua",
+        ]
+        for rel_s in core_files:
+            dst = game_dir / rel_s
+            if dst.exists():
+                log_fn(f"[OK] {rel_s} sha256={sha256_file(dst)[:16]}..")
+            else:
+                log_fn(f"[MISSING] {rel_s}")
+                issues += 1
+
+    conflict_names = ("choomlink", "coopnet", "cybermp", "cyberpunkmp")
+    scan_dirs = [
+        game_dir / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods",
+        game_dir / "red4ext" / "plugins",
+        game_dir / "r6" / "scripts",
+    ]
+    for sdir in scan_dirs:
+        if not sdir.exists():
+            continue
+        for child in sdir.iterdir():
+            if any(bad in child.name.lower() for bad in conflict_names):
+                log_fn(f"[CONFLICT] Leftover competing co-op mod detected: {child.relative_to(game_dir)}")
+                issues += 1
+
+    if issues == 0:
+        log_fn("[PASS] All dependencies, NightLink files (SHA-256), and conflict checks passed!")
+        return True
+    log_fn(f"[WARN] Verification finished with {issues} issue(s) found.")
+    return False
+
+
+def clean_cache(log_fn: Callable[[str], None]) -> None:
+    if not CACHE_DIR.exists():
+        log_fn("[INFO] Cache directory is already empty.")
+        return
+    files = 0
+    freed = 0
+    for p in list(CACHE_DIR.rglob("*")):
+        if p.is_file():
+            try:
+                freed += p.stat().st_size
+                p.unlink()
+                files += 1
+            except OSError as e:
+                log_fn(f"[WARN] Could not remove {p.name}: {e}")
+    log_fn(f"[OK] Cleaned cache: {files} file(s) removed ({freed / (1024 * 1024):.2f} MB freed).")
+
+
+def install_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None], version_tag: str = NIGHTLINK_VERSION) -> None:
     if not MOD_DIR.exists():
         raise FileNotFoundError(f"Mod directory missing: {MOD_DIR}")
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -341,7 +479,8 @@ def install_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> None
         shutil.copy2(src, dst)
         count += 1
         log_fn(f"  Installed {rel}")
-    log_fn(f"[OK] NightLink mod installed ({count} files).")
+    write_nightlink_version_marker(game_dir, version_tag)
+    log_fn(f"[OK] NightLink {version_tag} installed ({count} files).")
 
 
 def uninstall_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> None:
@@ -419,7 +558,7 @@ def update_nightlink_from_github(game_dir: Path, log_fn: Callable[[str], None]) 
     if err or not durl:
         log_fn(f"[INFO] GitHub NightLink update unavailable ({err or 'no zip asset'}); using bundled mod files.")
         if MOD_DIR.exists():
-            install_nightlink_mod(game_dir, log_fn)
+            install_nightlink_mod(game_dir, log_fn, NIGHTLINK_VERSION)
             return True
         return False
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -428,6 +567,8 @@ def update_nightlink_from_github(game_dir: Path, log_fn: Callable[[str], None]) 
     log_fn(f"Downloading NightLink {tag} from {NIGHTLINK_REPO}...")
     download_file(durl, zip_path, log_fn)
     _extract_nightlink_zip(zip_path, game_dir, log_fn)
+    write_nightlink_version_marker(game_dir, tag)
+    log_fn(f"[OK] Recorded installed version marker: {tag}")
     return True
 
 
@@ -708,12 +849,10 @@ def run_gui() -> None:
                 log_ui(f"[INFO] Mod toggle state: {t_state.mode} ({len(t_state.disabled_paths)} item(s) stashed).")
             nl_tag, nl_url, nl_err = query_nightlink_release()
             nl_file_ver = read_installed_nightlink_version(gd)
-            nl_inst = (
-                nl_file_ver
-                or get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
-                or ("Disabled (stashed)" if t_state.mode != "enabled" else "Not installed")
-            )
-            current_ver = nl_file_ver or NIGHTLINK_VERSION
+            nl_inst = nl_file_ver or get_installed_nightlink_version(gd)
+            if t_state.mode != "enabled" and nl_inst == "Not installed":
+                nl_inst = "Disabled (stashed)"
+            current_ver = nl_file_ver or nl_inst
             if t_state.mode == "all":
                 nl_st = (nl_inst, nl_tag, "Disabled (Vanilla Mode)")
             elif t_state.mode == "nightlink":
@@ -724,7 +863,7 @@ def run_gui() -> None:
                 nl_st = (nl_inst, nl_tag, f"Update available ({nl_tag})")
                 log_ui(f"[UPDATE] NightLink {nl_tag} available on GitHub!")
             else:
-                nl_st = (nl_inst, nl_tag, f"Ready ({nl_tag})")
+                nl_st = (nl_inst, nl_tag, f"Up to date ({nl_tag})")
             deps_state = inspect_all(gd, log_ui)
             refresh_tree(deps_state, nl_st)
             refresh_mode_label(gd)
@@ -917,6 +1056,25 @@ def run_gui() -> None:
         except Exception as e:
             log_ui(f"[ERROR] Could not start relay: {e}")
 
+    def do_verify() -> None:
+        gd = get_valid_game_dir()
+        if not gd:
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                verify_install_sha256(gd, log_ui)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_clean_cache() -> None:
+        clean_cache(log_ui)
+
     row1_buttons = [
         ttk.Button(btn_row1, text="Check Status", command=do_check),
         ttk.Button(btn_row1, text="Install / Update All (2.51)", command=do_install_all),
@@ -930,6 +1088,8 @@ def run_gui() -> None:
     ref_entry.pack(side=tk.LEFT, padx=2)
 
     row2_buttons = [
+        ttk.Button(btn_row2, text="Verify Install (SHA-256)", command=do_verify),
+        ttk.Button(btn_row2, text="Clean Cache", command=do_clean_cache),
         ttk.Button(btn_row2, text="Uninstall NightLink", command=do_uninstall),
         ttk.Button(btn_row2, text="Start Relay (27078)", command=do_start_relay),
         ttk.Button(btn_row2, text="Launch CP2077", command=do_launch),
@@ -966,6 +1126,11 @@ def main() -> int:
         help="Read-only check of game directory, built NightLink.dll, and GitHub 2.51 releases",
     )
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify installed NightLink files (SHA-256), dependencies, and conflicting mods",
+    )
+    parser.add_argument(
         "--hotfix-lua",
         action="store_true",
         help="Live-update only CET Lua scripts from GitHub (safe while Cyberpunk 2077 is open)",
@@ -1000,6 +1165,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.check:
         return run_cli_check(game_dir_override=args.game_dir)
+    if args.verify:
+        gd = args.game_dir or detect_game_dir()
+        if not gd:
+            print("[ERROR] Cyberpunk 2077 directory not found. Pass --game-dir PATH.")
+            return 1
+        return 0 if verify_install_sha256(gd, print) else 1
     if args.hotfix_lua:
         return run_cli_hotfix_lua(ref=args.ref, game_dir_override=args.game_dir, force=args.force)
     if args.disable_mods:
