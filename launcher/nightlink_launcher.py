@@ -5,8 +5,11 @@ Pure Python 3 stdlib (tkinter, urllib, zipfile, json, shutil, pathlib, threading
 No external pip dependencies required.
 
 Usage:
-  python nightlink_launcher.py          # Launch GUI
-  python nightlink_launcher.py --check  # Read-only check of game dir & GitHub 2.51 releases
+  python nightlink_launcher.py                         # Launch GUI
+  python nightlink_launcher.py --check                 # Read-only check of game dir & GitHub 2.51 releases
+  python nightlink_launcher.py --hotfix-lua            # Live-update only CET Lua scripts from GitHub
+  python nightlink_launcher.py --disable-mods all      # Disable all mods (Vanilla mode)
+  python nightlink_launcher.py --enable-mods           # Re-enable previously disabled mods
 """
 
 from __future__ import annotations
@@ -27,6 +30,17 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+from lua_hotfix import (
+    hotfix_lua_from_github,
+    is_cyberpunk_running,
+    read_installed_nightlink_version,
+)
+from mod_toggle import (
+    disable_mods,
+    enable_mods,
+    get_toggle_status,
+)
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
 NIGHTLINK_REPO = "Core8662/NightLink"
@@ -444,9 +458,9 @@ def install_all_deps_and_mod(
     log_fn(f"[DONE] All dependencies + NightLink installed! Backups saved to {backup_dir}")
 
 
-def run_cli_check() -> int:
+def run_cli_check(game_dir_override: Optional[Path] = None) -> int:
     print(f"=== {APP_TITLE} — Read-Only Check ===")
-    game_dir = detect_game_dir()
+    game_dir = game_dir_override or detect_game_dir()
     if game_dir:
         exe = game_dir / "bin" / "x64" / "Cyberpunk2077.exe"
         exe_ver = get_pe_version(exe)
@@ -470,17 +484,85 @@ def run_cli_check() -> int:
     return 0
 
 
+def run_cli_hotfix_lua(ref: str, game_dir_override: Optional[Path] = None, force: bool = False) -> int:
+    print(f"=== {APP_TITLE} — Hotfix Lua (Live) ===")
+    game_dir = game_dir_override or detect_game_dir()
+    if not game_dir or not (game_dir / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+        print("[ERROR] Cyberpunk 2077 directory not found. Pass --game-dir PATH.")
+        return 1
+    if is_cyberpunk_running():
+        print("Cyberpunk 2077 is running — hotfixing Lua only (DLL/Redscript untouched).")
+    installed_hint = (
+        read_installed_nightlink_version(game_dir)
+        or get_pe_version(game_dir / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+    )
+    try:
+        report = hotfix_lua_from_github(
+            game_dir,
+            NIGHTLINK_REPO,
+            ref,
+            BACKUP_ROOT,
+            USER_AGENT,
+            print,
+            force=force,
+            confirm_on_warning=None,
+            installed_version_hint=installed_hint,
+        )
+    except Exception as e:
+        print(f"[ERROR] {e}")
+        return 1
+    if not report.applied:
+        return 2
+    return 0
+
+
+def run_cli_disable_mods(mode: str, game_dir_override: Optional[Path] = None) -> int:
+    print(f"=== {APP_TITLE} — Disable Mods ({mode}) ===")
+    game_dir = game_dir_override or detect_game_dir()
+    if not game_dir or not (game_dir / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+        print("[ERROR] Cyberpunk 2077 directory not found. Pass --game-dir PATH.")
+        return 1
+    if is_cyberpunk_running():
+        print("[BLOCKED] Close Cyberpunk 2077 before disabling mods.")
+        return 2
+    try:
+        disable_mods(game_dir, mode, print)
+    except Exception as e:
+        print(f"[ERROR] {e}")
+        return 1
+    return 0
+
+
+def run_cli_enable_mods(game_dir_override: Optional[Path] = None) -> int:
+    print(f"=== {APP_TITLE} — Enable Mods ===")
+    game_dir = game_dir_override or detect_game_dir()
+    if not game_dir or not (game_dir / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+        print("[ERROR] Cyberpunk 2077 directory not found. Pass --game-dir PATH.")
+        return 1
+    if is_cyberpunk_running():
+        print("[BLOCKED] Close Cyberpunk 2077 before re-enabling mods.")
+        return 2
+    try:
+        enable_mods(game_dir, print)
+    except Exception as e:
+        print(f"[ERROR] {e}")
+        return 1
+    return 0
+
+
 def run_gui() -> None:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("760x560")
-    root.minsize(680, 480)
+    root.geometry("780x610")
+    root.minsize(700, 520)
 
     detected = detect_game_dir()
     game_var = tk.StringVar(value=str(detected) if detected else "")
+    lua_ref_var = tk.StringVar(value="main")
+    mode_var = tk.StringVar(value="Mods: Unknown")
     deps_state: list[Dependency] = []
 
     top = ttk.Frame(root, padding=10)
@@ -493,6 +575,7 @@ def run_gui() -> None:
         chosen = filedialog.askdirectory(title="Select Cyberpunk 2077 folder")
         if chosen:
             game_var.set(chosen)
+            refresh_mode_label(Path(chosen))
 
     ttk.Button(top, text="Browse...", command=browse).pack(side=tk.LEFT)
 
@@ -510,8 +593,12 @@ def run_gui() -> None:
     tree.column("status", width=260)
     tree.pack(fill=tk.BOTH, expand=True)
 
-    btn_frame = ttk.Frame(root, padding=(10, 4))
-    btn_frame.pack(fill=tk.X)
+    btn_row1 = ttk.Frame(root, padding=(10, 4, 10, 2))
+    btn_row1.pack(fill=tk.X)
+    btn_row2 = ttk.Frame(root, padding=(10, 2, 10, 2))
+    btn_row2.pack(fill=tk.X)
+    btn_row3 = ttk.Frame(root, padding=(10, 2, 10, 4))
+    btn_row3.pack(fill=tk.X)
 
     log_box = scrolledtext.ScrolledText(root, height=11, state=tk.DISABLED, font=("Consolas", 9))
     log_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
@@ -524,6 +611,19 @@ def run_gui() -> None:
             log_box.configure(state=tk.DISABLED)
 
         root.after(0, _append)
+
+    def refresh_mode_label(gd: Optional[Path]) -> None:
+        if not gd or not (gd / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+            root.after(0, lambda: mode_var.set("Mods: Unknown"))
+            return
+        st = get_toggle_status(gd)
+        if st.mode == "all":
+            label = f"Mods: Vanilla Mode ({len(st.disabled_paths)} disabled)"
+        elif st.mode == "nightlink":
+            label = f"Mods: NightLink Disabled ({len(st.disabled_paths)} stashed)"
+        else:
+            label = "Mods: Enabled"
+        root.after(0, lambda val=label: mode_var.set(val))
 
     def refresh_tree(deps: list[Dependency], nl_status: Optional[tuple[str, str, str]] = None) -> None:
         def _upd() -> None:
@@ -546,15 +646,56 @@ def run_gui() -> None:
             return None
         return p
 
+    def ensure_game_closed(action_name: str) -> bool:
+        if is_cyberpunk_running():
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Cyberpunk2077.exe is currently running.\n\n"
+                f"Windows locks NightLink.dll and Redscript only compiles on game launch, "
+                f"so '{action_name}' cannot run safely while the game is open.\n\n"
+                "Close Cyberpunk 2077 first, or click 'Hotfix Lua (Live)' for Lua-only fixes.",
+            )
+            log_ui(f"[BLOCKED] Close Cyberpunk 2077 before running '{action_name}'.")
+            return False
+        return True
+
+    def ensure_mods_enabled(gd: Path, action_name: str) -> bool:
+        st = get_toggle_status(gd)
+        if st.mode != "enabled":
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Mods are currently disabled ({st.mode} mode).\n\n"
+                f"Click 'Enable Mods' before running '{action_name}' so files aren't duplicated.",
+            )
+            log_ui(f"[BLOCKED] Re-enable mods before running '{action_name}'.")
+            return False
+        return True
+
+    def ask_yes_no_threadsafe(title: str, message: str) -> bool:
+        done = threading.Event()
+        answer = [False]
+
+        def _prompt() -> None:
+            try:
+                answer[0] = bool(messagebox.askyesno(title, message))
+            finally:
+                done.set()
+
+        root.after(0, _prompt)
+        done.wait()
+        return answer[0]
+
     def set_busy(busy: bool) -> None:
         st = tk.DISABLED if busy else tk.NORMAL
         for b in buttons:
             root.after(0, lambda btn=b, state=st: btn.configure(state=state))
+        root.after(0, lambda state=st: ref_entry.configure(state=state))
 
     def do_check() -> None:
         gd = get_valid_game_dir()
         if not gd:
             return
+        refresh_mode_label(gd)
         set_busy(True)
 
         def worker() -> None:
@@ -562,24 +703,38 @@ def run_gui() -> None:
             log_ui("Checking installed versions and latest GitHub releases...")
             exe_ver = get_pe_version(gd / "bin" / "x64" / "Cyberpunk2077.exe")
             log_ui(f"Game EXE: {exe_ver}")
+            t_state = get_toggle_status(gd)
+            if t_state.mode != "enabled":
+                log_ui(f"[INFO] Mod toggle state: {t_state.mode} ({len(t_state.disabled_paths)} item(s) stashed).")
             nl_tag, nl_url, nl_err = query_nightlink_release()
-            nl_inst = get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll") or "Not installed"
-            if nl_err:
+            nl_file_ver = read_installed_nightlink_version(gd)
+            nl_inst = (
+                nl_file_ver
+                or get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+                or ("Disabled (stashed)" if t_state.mode != "enabled" else "Not installed")
+            )
+            current_ver = nl_file_ver or NIGHTLINK_VERSION
+            if t_state.mode == "all":
+                nl_st = (nl_inst, nl_tag, "Disabled (Vanilla Mode)")
+            elif t_state.mode == "nightlink":
+                nl_st = (nl_inst, nl_tag, "Disabled (NightLink only)")
+            elif nl_err:
                 nl_st = (nl_inst, nl_tag, f"GitHub check failed ({nl_err})")
-            elif nl_url and nl_tag != NIGHTLINK_VERSION:
+            elif nl_url and nl_tag != current_ver:
                 nl_st = (nl_inst, nl_tag, f"Update available ({nl_tag})")
                 log_ui(f"[UPDATE] NightLink {nl_tag} available on GitHub!")
             else:
                 nl_st = (nl_inst, nl_tag, f"Ready ({nl_tag})")
             deps_state = inspect_all(gd, log_ui)
             refresh_tree(deps_state, nl_st)
+            refresh_mode_label(gd)
             set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def do_install_all() -> None:
         gd = get_valid_game_dir()
-        if not gd:
+        if not gd or not ensure_game_closed("Install / Update All (2.51)") or not ensure_mods_enabled(gd, "Install / Update All (2.51)"):
             return
         if not messagebox.askyesno(
             APP_TITLE,
@@ -600,13 +755,14 @@ def run_gui() -> None:
             except Exception as e:
                 log_ui(f"[ERROR] {e}")
             finally:
+                refresh_mode_label(gd)
                 set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def do_install_mod_only() -> None:
         gd = get_valid_game_dir()
-        if not gd:
+        if not gd or not ensure_game_closed("Update NightLink (GitHub)") or not ensure_mods_enabled(gd, "Update NightLink (GitHub)"):
             return
         set_busy(True)
 
@@ -616,13 +772,109 @@ def run_gui() -> None:
             except Exception as e:
                 log_ui(f"[ERROR] {e}")
             finally:
+                refresh_mode_label(gd)
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_hotfix_lua() -> None:
+        gd = get_valid_game_dir()
+        if not gd or not ensure_mods_enabled(gd, "Hotfix Lua (Live)"):
+            return
+        ref = lua_ref_var.get().strip() or "main"
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                if is_cyberpunk_running():
+                    log_ui("Cyberpunk 2077 is running — hotfixing Lua only (DLL/Redscript untouched).")
+                installed_hint = (
+                    read_installed_nightlink_version(gd)
+                    or get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+                )
+
+                def confirm_cb(warnings: list[str]) -> bool:
+                    bullet_list = "\n".join(f"• {w}" for w in warnings)
+                    return ask_yes_no_threadsafe(
+                        APP_TITLE,
+                        "Compatibility warning detected for live Lua hotfix:\n\n"
+                        f"{bullet_list}\n\n"
+                        "Apply Lua-only files anyway?",
+                    )
+
+                hotfix_lua_from_github(
+                    gd,
+                    NIGHTLINK_REPO,
+                    ref,
+                    BACKUP_ROOT,
+                    USER_AGENT,
+                    log_ui,
+                    force=False,
+                    confirm_on_warning=confirm_cb,
+                    installed_version_hint=installed_hint,
+                )
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_disable(mode: str, label: str, detail: str) -> None:
+        gd = get_valid_game_dir()
+        if not gd or not ensure_game_closed(label):
+            return
+        if not messagebox.askyesno(APP_TITLE, detail):
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                disable_mods(gd, mode, log_ui)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                refresh_mode_label(gd)
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_disable_nightlink() -> None:
+        do_disable(
+            "nightlink",
+            "Disable NightLink",
+            "Temporarily disable NightLink Co-op only (other mods stay active)?\n\n"
+            "Files are safely moved to .nightlink_disabled/ inside the game folder and can be restored with 'Enable Mods'.",
+        )
+
+    def do_disable_all() -> None:
+        do_disable(
+            "all",
+            "Disable All (Vanilla)",
+            "Temporarily disable NightLink AND mod loaders (RED4ext, CET, r6/scripts) for a normal/vanilla playthrough?\n\n"
+            "Nothing is deleted — click 'Enable Mods' anytime to restore everything.",
+        )
+
+    def do_enable_mods() -> None:
+        gd = get_valid_game_dir()
+        if not gd or not ensure_game_closed("Enable Mods"):
+            return
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                enable_mods(gd, log_ui)
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                refresh_mode_label(gd)
                 set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def do_uninstall() -> None:
         gd = get_valid_game_dir()
-        if not gd:
+        if not gd or not ensure_game_closed("Uninstall NightLink") or not ensure_mods_enabled(gd, "Uninstall NightLink"):
             return
         if not messagebox.askyesno(APP_TITLE, "Remove NightLink mod files from the game directory?"):
             return
@@ -634,6 +886,7 @@ def run_gui() -> None:
             except Exception as e:
                 log_ui(f"[ERROR] {e}")
             finally:
+                refresh_mode_label(gd)
                 set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -644,8 +897,12 @@ def run_gui() -> None:
             return
         exe = gd / "bin" / "x64" / "Cyberpunk2077.exe"
         try:
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
-            log_ui(f"Launched {exe}")
+            if os.name == "nt" and "steamapps" in str(gd).lower():
+                os.startfile("steam://rungameid/1091500")  # type: ignore[attr-defined]
+                log_ui("Launched Cyberpunk 2077 via Steam (steam://rungameid/1091500).")
+            else:
+                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+                log_ui(f"Launched {exe}")
         except Exception as e:
             log_ui(f"[ERROR] Could not launch game: {e}")
 
@@ -660,19 +917,40 @@ def run_gui() -> None:
         except Exception as e:
             log_ui(f"[ERROR] Could not start relay: {e}")
 
-    buttons = [
-        ttk.Button(btn_frame, text="Check Status", command=do_check),
-        ttk.Button(btn_frame, text="Install / Update All (2.51)", command=do_install_all),
-        ttk.Button(btn_frame, text="Update NightLink (GitHub)", command=do_install_mod_only),
-        ttk.Button(btn_frame, text="Uninstall NightLink", command=do_uninstall),
-        ttk.Button(btn_frame, text="Start Relay (27078)", command=do_start_relay),
-        ttk.Button(btn_frame, text="Launch CP2077", command=do_launch),
+    row1_buttons = [
+        ttk.Button(btn_row1, text="Check Status", command=do_check),
+        ttk.Button(btn_row1, text="Install / Update All (2.51)", command=do_install_all),
+        ttk.Button(btn_row1, text="Update NightLink (GitHub)", command=do_install_mod_only),
+        ttk.Button(btn_row1, text="Hotfix Lua (Live)", command=do_hotfix_lua),
     ]
-    for b in buttons:
+    for b in row1_buttons:
         b.pack(side=tk.LEFT, padx=3)
+    ttk.Label(btn_row1, text="Ref:").pack(side=tk.LEFT, padx=(6, 2))
+    ref_entry = ttk.Entry(btn_row1, textvariable=lua_ref_var, width=12)
+    ref_entry.pack(side=tk.LEFT, padx=2)
+
+    row2_buttons = [
+        ttk.Button(btn_row2, text="Uninstall NightLink", command=do_uninstall),
+        ttk.Button(btn_row2, text="Start Relay (27078)", command=do_start_relay),
+        ttk.Button(btn_row2, text="Launch CP2077", command=do_launch),
+    ]
+    for b in row2_buttons:
+        b.pack(side=tk.LEFT, padx=3)
+
+    row3_buttons = [
+        ttk.Button(btn_row3, text="Disable NightLink", command=do_disable_nightlink),
+        ttk.Button(btn_row3, text="Disable All (Vanilla)", command=do_disable_all),
+        ttk.Button(btn_row3, text="Enable Mods", command=do_enable_mods),
+    ]
+    for b in row3_buttons:
+        b.pack(side=tk.LEFT, padx=3)
+    ttk.Label(btn_row3, textvariable=mode_var).pack(side=tk.LEFT, padx=(10, 2))
+
+    buttons = row1_buttons + row2_buttons + row3_buttons
 
     if detected:
         log_ui(f"Auto-detected Cyberpunk 2077: {detected}")
+        refresh_mode_label(detected)
         do_check()
     else:
         log_ui("Select your Cyberpunk 2077 directory and click 'Check Status'.")
@@ -687,9 +965,47 @@ def main() -> int:
         action="store_true",
         help="Read-only check of game directory, built NightLink.dll, and GitHub 2.51 releases",
     )
+    parser.add_argument(
+        "--hotfix-lua",
+        action="store_true",
+        help="Live-update only CET Lua scripts from GitHub (safe while Cyberpunk 2077 is open)",
+    )
+    parser.add_argument(
+        "--ref",
+        default="main",
+        help="GitHub branch, tag, or commit SHA to pull Lua scripts from (default: main)",
+    )
+    parser.add_argument(
+        "--disable-mods",
+        choices=("nightlink", "all"),
+        default=None,
+        help="Reversibly disable NightLink only ('nightlink') or all mod loaders ('all' for vanilla play)",
+    )
+    parser.add_argument(
+        "--enable-mods",
+        action="store_true",
+        help="Re-enable mods previously disabled with --disable-mods",
+    )
+    parser.add_argument(
+        "--game-dir",
+        type=Path,
+        default=None,
+        help="Override auto-detected Cyberpunk 2077 directory for CLI commands",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Proceed with --hotfix-lua even if native DLL or Redscript drift warning is detected",
+    )
     args = parser.parse_args()
     if args.check:
-        return run_cli_check()
+        return run_cli_check(game_dir_override=args.game_dir)
+    if args.hotfix_lua:
+        return run_cli_hotfix_lua(ref=args.ref, game_dir_override=args.game_dir, force=args.force)
+    if args.disable_mods:
+        return run_cli_disable_mods(mode=args.disable_mods, game_dir_override=args.game_dir)
+    if args.enable_mods:
+        return run_cli_enable_mods(game_dir_override=args.game_dir)
     run_gui()
     return 0
 
