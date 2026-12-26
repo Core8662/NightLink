@@ -279,6 +279,11 @@ function M.handleLine(line, ctx, now)
             if combat then combat.handleMelee(pid, payload, localId, puppets, name) end
         elseif evKind == "grenade" then
             if combat then combat.handleGrenade(payload, pushChat, name) end
+        elseif evKind == "pvp" then
+            local on = (payload == "1")
+            if combat then combat.friendlyFire = on end
+            if puppets and puppets.setPvpMode then puppets.setPvpMode(on) end
+            pushChat(string.format("* %s turned PvP / Friendly Fire %s", name, on and "ON" or "OFF"))
         elseif evKind == "stars" then
             if pid and M.peers[pid] then
                 M.peers[pid].stars = tonumber(payload) or 0

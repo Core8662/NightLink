@@ -334,7 +334,7 @@ end
 local function drawUI()
     if not ui.open then return end
     ImGui.SetNextWindowSize(500, 640, ImGuiCond.FirstUseEver)
-    if not ImGui.Begin("NightLink Co-op v1.2.2") then ImGui.End() return end
+    if not ImGui.Begin("NightLink Co-op v1.2.3") then ImGui.End() return end
 
     parseStatus()
     if not nativeAvailable() then
@@ -483,6 +483,9 @@ local function drawUI()
             if ffCh then
                 combat.friendlyFire = ffVal
                 if puppets.setPvpMode then puppets.setPvpMode(ffVal) end
+                if state.connected then
+                    pcall(NightLink_SendEvent, "pvp", ffVal and "1" or "0")
+                end
                 savePrefs()
             end
             ImGui.SameLine()
@@ -621,7 +624,8 @@ registerForEvent("onInit", function()
         end
     end
     state.ready = true
-    print("[NightLink] v1.2.2 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    print("[NightLink] v1.2.3 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    puppets.cleanupOrphans()
 end)
 
 registerForEvent("onOverlayOpen", function() ui.open = true end)
@@ -716,7 +720,7 @@ registerForEvent("onUpdate", function(dt)
         scenes.tick(dt, state.clock, isHost, state.connected)
         appearance.tick(dt, state.connected)
         cyberware.tick(dt, state.connected, sync.peers, puppets, npcs, combat.friendlyFire)
-        combat.tick(dt, state.connected, state.lastWeapon, sync.peers, nil, npcs.mirrors, hud, state.localId, ui.name)
+        combat.tick(dt, state.connected, state.lastWeapon, sync.peers, nil, npcs.mirrors, hud, state.localId, ui.name, puppets)
         debuglab.tick(dt, state.clock, puppets)
         puppets.update(dt, state.clock, ui.interpDelayMs, vehicles)
         vehicles.update(dt, state.clock)

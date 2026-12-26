@@ -45,7 +45,7 @@ from mod_toggle import (
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
 NIGHTLINK_REPO = "Core8662/NightLink"
-NIGHTLINK_VERSION = "v1.2.2"
+NIGHTLINK_VERSION = "v1.2.3"
 if getattr(sys, "frozen", False):
     _EXE_DIR = Path(sys.executable).resolve().parent
     PROJECT_ROOT = _EXE_DIR.parent if (_EXE_DIR.parent / "mod").is_dir() else _EXE_DIR

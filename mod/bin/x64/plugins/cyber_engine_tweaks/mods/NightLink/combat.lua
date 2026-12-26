@@ -67,37 +67,73 @@ local function getAmmoInMag(player)
     return (ok and tonumber(ammo)) or -1
 end
 
--- Crosshair cone check against remote puppets within 80 m, distinguishing headshot (p.z + 1.55) vs bodyshot (p.z + 1.1).
-local function findAimedPeer(player, peers)
+-- Crosshair hit check against remote puppets within 80 m:
+-- 1) Direct TargetingSystem:GetLookAtObject match against puppet entity ID (100% accurate at any distance)
+-- 2) Camera ray-to-capsule check using GetActiveCameraWorldPosition() (0.45m body / 0.24m head).
+local function findAimedPeer(player, peers, puppets)
     local okCam, cam = pcall(function() return Game.GetCameraSystem():GetActiveCameraForward() end)
-    local okPos, pPos = pcall(function() return player:GetWorldPosition() end)
-    if not (okCam and cam and okPos and pPos) then return -1, false end
+    local okEye, eye = pcall(function() return Game.GetCameraSystem():GetActiveCameraWorldPosition() end)
+    if not (okEye and eye) then
+        local okPos, pPos = pcall(function() return player:GetWorldPosition() end)
+        if okPos and pPos then
+            eye = Vector4.new(pPos.x, pPos.y, pPos.z + 1.6, 1.0)
+        end
+    end
+    if not (okCam and cam and eye) then return -1, false end
 
+    -- Tier 1: direct crosshair entity check on spawned puppets
+    if puppets and puppets.puppets then
+        local okLook, lookObj = pcall(function()
+            return Game.GetTargetingSystem():GetLookAtObject(player, false, false)
+        end)
+        if okLook and lookObj then
+            local okH, lookHash = pcall(function() return tostring(lookObj:GetEntityID().hash) end)
+            if okH and lookHash then
+                for pid, pp in pairs(puppets.puppets) do
+                    if pp and pp.id and pp.id.hash and tostring(pp.id.hash) == lookHash then
+                        local p = peers and peers[pid]
+                        local isHs = false
+                        if p and p.hasState then
+                            local hx, hy, hz = p.x - eye.x, p.y - eye.y, (p.z + 1.58) - eye.z
+                            local proj = hx * cam.x + hy * cam.y + hz * cam.z
+                            if proj > 0.3 then
+                                local px, py, pz = hx - cam.x * proj, hy - cam.y * proj, hz - cam.z * proj
+                                if (px * px + py * py + pz * pz) <= (0.24 * 0.24) then isHs = true end
+                            end
+                        end
+                        return pid, isHs
+                    end
+                end
+            end
+        end
+    end
+
+    -- Tier 2: camera ray-to-capsule fallback
     local bestPeer = -1
-    local bestDot = 0.992 -- ~7 degree body cone
+    local bestDist2 = 0.45 * 0.45
     local bestHeadshot = false
     for pid, p in pairs(peers) do
         if p.hasState then
-            local dx = p.x - pPos.x
-            local dy = p.y - pPos.y
-            -- Head check (p.z + 1.55, tighter ~4.8 deg cone)
-            local hdz = (p.z + 1.55) - (pPos.z + 1.5)
-            local hdist = math.sqrt(dx * dx + dy * dy + hdz * hdz)
-            if hdist > 0.5 and hdist <= 80.0 then
-                local hdot = (dx * cam.x + dy * cam.y + hdz * cam.z) / hdist
-                if hdot > 0.9965 and hdot > bestDot then
-                    bestDot = hdot
+            -- Head sphere at p.z + 1.58 (radius 0.24m)
+            local hx, hy, hz = p.x - eye.x, p.y - eye.y, (p.z + 1.58) - eye.z
+            local hproj = hx * cam.x + hy * cam.y + hz * cam.z
+            if hproj > 0.4 and hproj <= 80.0 then
+                local rx, ry, rz = hx - cam.x * hproj, hy - cam.y * hproj, hz - cam.z * hproj
+                local d2 = rx * rx + ry * ry + rz * rz
+                if d2 <= (0.24 * 0.24) and d2 < bestDist2 then
+                    bestDist2 = d2
                     bestPeer = pid
                     bestHeadshot = true
                 end
             end
-            -- Body check (p.z + 1.1)
-            local bdz = (p.z + 1.1) - (pPos.z + 1.5)
-            local bdist = math.sqrt(dx * dx + dy * dy + bdz * bdz)
-            if bdist > 0.5 and bdist <= 80.0 then
-                local bdot = (dx * cam.x + dy * cam.y + bdz * cam.z) / bdist
-                if bdot > bestDot then
-                    bestDot = bdot
+            -- Body center at p.z + 1.05 (radius 0.45m)
+            local bx, by, bz = p.x - eye.x, p.y - eye.y, (p.z + 1.05) - eye.z
+            local bproj = bx * cam.x + by * cam.y + bz * cam.z
+            if bproj > 0.4 and bproj <= 80.0 then
+                local rx, ry, rz = bx - cam.x * bproj, by - cam.y * bproj, bz - cam.z * bproj
+                local d2 = rx * rx + ry * ry + rz * rz
+                if d2 <= (0.45 * 0.45) and d2 < bestDist2 then
+                    bestDist2 = d2
                     bestPeer = pid
                     bestHeadshot = false
                 end
@@ -131,7 +167,7 @@ local function findAimedNpc(player, npcMirrors)
     return bestOwner, bestNetId
 end
 
-function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors, hud, localId, localName)
+function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors, hud, localId, localName, puppets)
     if not connected then
         M.lastAmmo = -1
         M.lastWeaponRec = ""
@@ -176,7 +212,7 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
 
     local ammo = getAmmoInMag(player)
     if M.lastAmmo >= 0 and ammo >= 0 and ammo < M.lastAmmo then
-        local hitPeer, isHeadshot = findAimedPeer(player, peers)
+        local hitPeer, isHeadshot = findAimedPeer(player, peers, puppets)
         local dmg = isHeadshot and (M.BASE_SHOT_DAMAGE * M.HEADSHOT_MULT) or M.BASE_SHOT_DAMAGE
         local payload = string.format("%s|%d|%.1f|%d", currentWeapon ~= "" and currentWeapon or "none", hitPeer, dmg, isHeadshot and 1 or 0)
         pcall(NightLink_SendEvent, "shot", payload)
@@ -205,7 +241,7 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
             end
         end
         if M.lastStamina - s >= 6.0 and isMelee then
-            local hitPeer, isHeadshot = findAimedPeer(player, peers)
+            local hitPeer, isHeadshot = findAimedPeer(player, peers, puppets)
             local mdmg = isHeadshot and (M.BASE_MELEE_DAMAGE * M.HEADSHOT_MULT) or M.BASE_MELEE_DAMAGE
             pcall(NightLink_SendEvent, "melee", string.format("%s|%d|%.1f|%d", currentWeapon, hitPeer, mdmg, isHeadshot and 1 or 0))
             if hitPeer >= 0 and M.friendlyFire then
@@ -247,18 +283,16 @@ local function applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
         return pools:GetStatPoolValue(eid, gamedataStatPoolType.Health, true)
     end)
     local cur = (okHp and tonumber(hp)) or 100.0
-    local maxDmg = math.max(0.0, cur - 2.0)
-    local clamped = math.min(dmg, maxDmg)
-    if clamped > 0.0 then
-        -- 6th arg `true` = percentage of max HP (not flat HP points)
+    local targetHp = math.max(2.0, cur - dmg)
+    if targetHp < cur then
         pcall(function()
-            pools:RequestChangingStatPoolValue(eid, gamedataStatPoolType.Health, -clamped, nil, false, true)
+            pools:RequestSettingStatPoolValue(eid, gamedataStatPoolType.Health, targetHp, nil, true)
         end)
         pcall(function()
             GameObjectEffectHelper.StartEffectEvent(player, CName.new("fx_damage_high"))
         end)
     end
-    if cur - clamped <= 2.05 and not M.downed then
+    if targetHp <= 2.05 and not M.downed then
         M.downed = true
         pcall(function()
             pools:RequestSettingStatPoolValue(eid, gamedataStatPoolType.Health, 2.0, nil, true)

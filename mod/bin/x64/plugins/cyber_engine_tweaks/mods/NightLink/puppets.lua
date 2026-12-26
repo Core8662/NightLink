@@ -83,10 +83,10 @@ local function applyAttitude(ent)
         local pa = player:GetAttitudeAgent()
         local ea = ent:GetAttitudeAgent()
         if pa and ea then
-            -- Never set IsFollower or AIA_Friendly (both lock the player's trigger in CP2077!)
-            local att = M.pvpMode and EAIAttitude.AIA_Hostile or EAIAttitude.AIA_Neutral
-            ea:SetAttitudeTowards(pa, att)
-            pa:SetAttitudeTowards(ea, att)
+            -- ALWAYS use AIA_Neutral: never AIA_Friendly (locks trigger) and never AIA_Hostile
+            -- (makes the NPC freak out, aggro, and fire real AI bullets at the player!).
+            ea:SetAttitudeTowards(pa, EAIAttitude.AIA_Neutral)
+            pa:SetAttitudeTowards(ea, EAIAttitude.AIA_Neutral)
         end
     end)
 end
@@ -115,6 +115,7 @@ local function neutralizePuppetAI(ent, p)
         "SenseComponent",
         "TargetTracker",
         "HitReactionComponent",
+        "StimBroadcasterComponent",
     }
     local disabledCount = 0
     for _, name in ipairs(disableNames) do
@@ -739,7 +740,28 @@ local function applyClothingOnPuppet(ent, items)
     end
 end
 
+function M.cleanupOrphans()
+    pcall(function()
+        local des = Game.GetDynamicEntitySystem()
+        if not des then return end
+        local ids = des:GetTaggedIDs(CName.new(M.TAG))
+        if not ids then return end
+        local tracked = {}
+        for _, p in pairs(M.puppets) do
+            if p and p.id and p.id.hash then
+                tracked[tostring(p.id.hash)] = true
+            end
+        end
+        for _, eid in ipairs(ids) do
+            if eid and eid.hash and not tracked[tostring(eid.hash)] then
+                des:DeleteEntity(eid)
+            end
+        end
+    end)
+end
+
 function M.spawn(peerId, x, y, z, yaw, gender, presetIdx)
+    M.cleanupOrphans()
     local meta = M.pendingMeta[peerId]
     local prev = M.puppets[peerId]
     gender = (gender == "M" or gender == "F") and gender or (meta and meta.gender) or "F"
