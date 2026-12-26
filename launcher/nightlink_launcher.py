@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
+NIGHTLINK_REPO = "Core8662/NightLink"
+NIGHTLINK_VERSION = "v1.1.0"
 if getattr(sys, "frozen", False):
     _EXE_DIR = Path(sys.executable).resolve().parent
     PROJECT_ROOT = _EXE_DIR.parent if (_EXE_DIR.parent / "mod").is_dir() else _EXE_DIR
@@ -343,6 +345,78 @@ def uninstall_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> No
     log_fn(f"[OK] Uninstalled NightLink ({removed} folders removed).")
 
 
+def query_nightlink_release() -> tuple[str, str, Optional[str]]:
+    """Query latest NightLink release from GitHub. Returns (tag, asset_url, error)."""
+    url = f"https://api.github.com/repos/{NIGHTLINK_REPO}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "unknown")
+        assets = data.get("assets") or []
+        chosen_url = ""
+        for asset in assets:
+            aname = str(asset.get("name") or "")
+            if aname.lower().startswith("nightlink") and aname.lower().endswith(".zip"):
+                chosen_url = str(asset.get("browser_download_url") or "")
+                break
+        return tag, chosen_url, None
+    except urllib.error.HTTPError as e:
+        return "Unavailable", "", f"HTTP {e.code}"
+    except Exception as e:
+        return "Unavailable", "", str(e)
+
+
+def _extract_nightlink_zip(zip_path: Path, game_dir: Path, log_fn: Callable[[str], None]) -> int:
+    """Extract mod/ entries from a NightLink release zip into game_dir (and relay exe locally)."""
+    copied = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            norm = info.filename.replace("\\", "/")
+            if norm.startswith("mod/"):
+                rel = norm[len("mod/"):]
+                if not rel:
+                    continue
+                target = game_dir / Path(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                copied += 1
+            elif norm == "relay/nightlink_relay.exe":
+                target = PROJECT_ROOT / "relay" / "nightlink_relay.exe"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    log_fn(f"[OK] Installed {copied} NightLink file(s) from {zip_path.name}")
+    return copied
+
+
+def update_nightlink_from_github(game_dir: Path, log_fn: Callable[[str], None]) -> bool:
+    """Check GitHub Releases for latest NightLink zip and install into game_dir."""
+    tag, durl, err = query_nightlink_release()
+    if err or not durl:
+        log_fn(f"[INFO] GitHub NightLink update unavailable ({err or 'no zip asset'}); using bundled mod files.")
+        if MOD_DIR.exists():
+            install_nightlink_mod(game_dir, log_fn)
+            return True
+        return False
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"NightLink-{tag}.zip"
+    zip_path = CACHE_DIR / fname
+    log_fn(f"Downloading NightLink {tag} from {NIGHTLINK_REPO}...")
+    download_file(durl, zip_path, log_fn)
+    _extract_nightlink_zip(zip_path, game_dir, log_fn)
+    return True
+
+
 def install_all_deps_and_mod(
     game_dir: Path, deps: list[Dependency], log_fn: Callable[[str], None]
 ) -> None:
@@ -366,7 +440,7 @@ def install_all_deps_and_mod(
             continue
         extract_zip_with_backup(zip_path, game_dir, backup_dir, log_fn)
 
-    install_nightlink_mod(game_dir, log_fn)
+    update_nightlink_from_github(game_dir, log_fn)
     log_fn(f"[DONE] All dependencies + NightLink installed! Backups saved to {backup_dir}")
 
 
@@ -385,6 +459,8 @@ def run_cli_check() -> int:
     relay_exe = PROJECT_ROOT / "relay" / "nightlink_relay.exe"
     print(f"Built NightLink.dll: {'PRESENT (' + str(nl_dll.stat().st_size) + ' B)' if nl_dll.exists() else 'MISSING'}")
     print(f"Built nightlink_relay.exe: {'PRESENT (' + str(relay_exe.stat().st_size) + ' B)' if relay_exe.exists() else 'MISSING'}")
+    nl_tag, nl_url, nl_err = query_nightlink_release()
+    print(f"NightLink GitHub ({NIGHTLINK_REPO}): latest={nl_tag} | asset={'OK' if nl_url else (nl_err or 'MISSING')}")
     print("\nChecking required Patch 2.51 dependencies:")
     deps = inspect_all(game_dir, print)
 
@@ -449,10 +525,12 @@ def run_gui() -> None:
 
         root.after(0, _append)
 
-    def refresh_tree(deps: list[Dependency]) -> None:
+    def refresh_tree(deps: list[Dependency], nl_status: Optional[tuple[str, str, str]] = None) -> None:
         def _upd() -> None:
             for item in tree.get_children():
                 tree.delete(item)
+            if nl_status:
+                tree.insert("", tk.END, values=("NightLink Co-op", nl_status[0], nl_status[1], nl_status[2]))
             for d in deps:
                 tree.insert("", tk.END, values=(d.name, d.installed_version, d.latest_version, d.status))
 
@@ -484,8 +562,17 @@ def run_gui() -> None:
             log_ui("Checking installed versions and latest GitHub releases...")
             exe_ver = get_pe_version(gd / "bin" / "x64" / "Cyberpunk2077.exe")
             log_ui(f"Game EXE: {exe_ver}")
+            nl_tag, nl_url, nl_err = query_nightlink_release()
+            nl_inst = get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll") or "Not installed"
+            if nl_err:
+                nl_st = (nl_inst, nl_tag, f"GitHub check failed ({nl_err})")
+            elif nl_url and nl_tag != NIGHTLINK_VERSION:
+                nl_st = (nl_inst, nl_tag, f"Update available ({nl_tag})")
+                log_ui(f"[UPDATE] NightLink {nl_tag} available on GitHub!")
+            else:
+                nl_st = (nl_inst, nl_tag, f"Ready ({nl_tag})")
             deps_state = inspect_all(gd, log_ui)
-            refresh_tree(deps_state)
+            refresh_tree(deps_state, nl_st)
             set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -496,7 +583,7 @@ def run_gui() -> None:
             return
         if not messagebox.askyesno(
             APP_TITLE,
-            "Close Cyberpunk 2077 before installing.\n\nDownload/install all Patch 2.51 dependencies + NightLink v0.1 now?",
+            f"Close Cyberpunk 2077 before installing.\n\nDownload/install all Patch 2.51 dependencies + latest NightLink from GitHub ({NIGHTLINK_REPO})?",
         ):
             return
         set_busy(True)
@@ -525,7 +612,7 @@ def run_gui() -> None:
 
         def worker() -> None:
             try:
-                install_nightlink_mod(gd, log_ui)
+                update_nightlink_from_github(gd, log_ui)
             except Exception as e:
                 log_ui(f"[ERROR] {e}")
             finally:
@@ -576,7 +663,7 @@ def run_gui() -> None:
     buttons = [
         ttk.Button(btn_frame, text="Check Status", command=do_check),
         ttk.Button(btn_frame, text="Install / Update All (2.51)", command=do_install_all),
-        ttk.Button(btn_frame, text="Install NightLink Only", command=do_install_mod_only),
+        ttk.Button(btn_frame, text="Update NightLink (GitHub)", command=do_install_mod_only),
         ttk.Button(btn_frame, text="Uninstall NightLink", command=do_uninstall),
         ttk.Button(btn_frame, text="Start Relay (27078)", command=do_start_relay),
         ttk.Button(btn_frame, text="Launch CP2077", command=do_launch),
