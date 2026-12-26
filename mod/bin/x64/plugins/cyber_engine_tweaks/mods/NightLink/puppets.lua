@@ -6,9 +6,11 @@ local M = {}
 
 M.TAG = "nightlink_puppet"
 M.CANDIDATES = {
-    -- Verified non-story combat NPCs so CP2077 does NOT lock the player's trigger ("NoShootingAtFriendly").
-    -- resolveRecord() validates every candidate via TweakDB:GetRecord() so an invalid ID is never spawned.
+    -- Custom V-body puppet records (nightlink_v_puppet.archive + TweakXL ReactionPresets.NoReaction)
+    -- followed by NoReaction combat NPC presets and vanilla fallbacks.
     F = {
+        "Character.NightLinkPuppetF",
+        "Character.NightLinkMercF",
         "Character.afterlife_merc_netrunner_w_hard",
         "Character.afterlife_merc_solo_w_hard",
         "Character.mox_elite2_fmelee2_katana_wa",
@@ -23,6 +25,8 @@ M.CANDIDATES = {
         "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
     },
     M = {
+        "Character.NightLinkPuppetM",
+        "Character.NightLinkMercM",
         "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
         "Character.afterlife_merc_solo_m_hard",
         "Character.afterlife_merc_netrunner_m_hard",
@@ -35,12 +39,43 @@ M.CANDIDATES = {
 }
 
 M.PRESETS = {
-    { label = "Afterlife Netrunner", F = "Character.afterlife_merc_netrunner_w_hard", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
-    { label = "Tyger Claws Merc", F = "Character.tyger_claws_gangster1_ranged1_lexington_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
-    { label = "Militech Soldier", F = "Character.militech_ranger1_ranged1_saratoga_wa", M = "Character.militech_ranger1_ranged1_saratoga_ma" },
-    { label = "Mox Guard", F = "Character.mox_elite2_fmelee2_katana_wa", M = "Character.mox_grunt1_ranged1_lexington_ma" },
-    { label = "Valentinos Solo", F = "Character.valentinos_grunt1_ranged1_nue_wa", M = "Character.valentinos_grunt1_ranged1_nue_ma" },
+    { label = "V (Player Body)", F = "Character.NightLinkPuppetF", M = "Character.NightLinkPuppetM" },
+    { label = "Afterlife Netrunner", F = "Character.NightLinkMercF", M = "Character.NightLinkMercM" },
+    { label = "Militech Soldier", F = "Character.NightLinkMilitechF", M = "Character.NightLinkMilitechM" },
+    { label = "Mox Guard", F = "Character.NightLinkMoxF", M = "Character.NightLinkMoxM" },
+    { label = "Valentinos Solo", F = "Character.NightLinkValentinosF", M = "Character.NightLinkValentinosM" },
 }
+
+local vBodySetupDone = false
+local function ensureVBodyTweakSetup()
+    if vBodySetupDone then return end
+    vBodySetupDone = true
+    local defs = {
+        { rec = "Character.NightLinkPuppetF", src = "Character.TPP_Player_Cutscene_Female", path = "nightlink\\puppet\\v_female.ent" },
+        { rec = "Character.NightLinkPuppetM", src = "Character.TPP_Player_Cutscene_Male", path = "nightlink\\puppet\\v_male.ent" },
+    }
+    for _, d in ipairs(defs) do
+        pcall(function()
+            if not TweakDB:GetRecord(d.rec) then return end
+            local appName = TweakDB:GetFlat(d.src .. ".appearanceName")
+            if appName ~= nil then
+                TweakDB:SetFlat(d.rec .. ".appearanceName", appName)
+            end
+            local srcGenders = TweakDB:GetFlat(d.src .. ".genders")
+            if type(srcGenders) == "table" and #srcGenders > 0 then
+                local ids = {}
+                for i, g in ipairs(srcGenders) do
+                    local gName = d.rec .. "_gender" .. tostring(i)
+                    TweakDB:CloneRecord(gName, g)
+                    TweakDB:SetFlat(gName .. ".entity", d.path)
+                    table.insert(ids, TweakDBID.new(gName))
+                end
+                TweakDB:SetFlat(d.rec .. ".genders", ids)
+            end
+            TweakDB:Update(d.rec)
+        end)
+    end
+end
 
 M.pvpMode = false
 M.puppets = {} -- [peerId] = { id, gender, presetIdx, lookItems, pendingLook, ... }
@@ -48,6 +83,7 @@ M.pendingMeta = {} -- [peerId] = { gender, presetIdx, lookItems, weapon } buffer
 M.resolvedRecord = {}
 
 local function resolveRecord(gender, presetIdx)
+    ensureVBodyTweakSetup()
     gender = (gender == "M") and "M" or "F"
     local pIdx = tonumber(presetIdx) or 1
     if pIdx < 1 or pIdx > #M.PRESETS then pIdx = 1 end

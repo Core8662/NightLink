@@ -954,3 +954,48 @@ protected cb func OnHit(evt: ref<gameHitEvent>) -> Bool {
   };
   return ret;
 }
+
+@wrapMethod(NPCPuppet)
+protected cb func OnGameAttached() -> Bool {
+  let ret: Bool = wrappedMethod();
+  let recStr: String = TDBID.ToStringDEBUG(this.GetRecordID());
+  if StrBeginsWith(recStr, "Character.NightLink") {
+    let ai: ref<IComponent> = this.FindComponentByName(n"AIComponent");
+    if IsDefined(ai) {
+      ai.Toggle(false);
+    };
+    let movePol: ref<IComponent> = this.FindComponentByName(n"movePoliciesComponent");
+    if IsDefined(movePol) {
+      movePol.Toggle(false);
+    };
+    let moveComp: ref<IComponent> = this.FindComponentByName(n"moveComponent");
+    if IsDefined(moveComp) {
+      moveComp.Toggle(false);
+    };
+    let senses: ref<IComponent> = this.FindComponentByName(n"SenseComponent");
+    if IsDefined(senses) {
+      senses.Toggle(false);
+    };
+    let tracker: ref<IComponent> = this.FindComponentByName(n"TargetTracker");
+    if IsDefined(tracker) {
+      tracker.Toggle(false);
+    };
+    let hitReact: ref<IComponent> = this.FindComponentByName(n"HitReactionComponent");
+    if IsDefined(hitReact) {
+      hitReact.Toggle(false);
+    };
+    let reactMgr: ref<IComponent> = this.FindComponentByName(n"ReactionManager");
+    if IsDefined(reactMgr) {
+      reactMgr.Toggle(false);
+    };
+    let stimB: ref<IComponent> = this.FindComponentByName(n"StimBroadcasterComponent");
+    if IsDefined(stimB) {
+      stimB.Toggle(false);
+    };
+    let att: ref<AttitudeAgent> = this.GetAttitudeAgent();
+    if IsDefined(att) {
+      att.SetAttitudeGroup(n"neutral");
+    };
+  };
+  return ret;
+}

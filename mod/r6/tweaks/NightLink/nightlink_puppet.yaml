@@ -1,0 +1,73 @@
+Character.NightLinkPuppetF:
+  $base: Character.afterlife_merc_netrunner_w_hard
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+  entityTemplatePath: nightlink\puppet\v_female.ent
+  genders: []
+
+Character.NightLinkPuppetM:
+  $base: Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+  entityTemplatePath: nightlink\puppet\v_male.ent
+  genders: []
+
+Character.NightLinkMercF:
+  $base: Character.afterlife_merc_netrunner_w_hard
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkMercM:
+  $base: Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkMilitechF:
+  $base: Character.militech_ranger1_ranged1_saratoga_wa
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkMilitechM:
+  $base: Character.militech_ranger1_ranged1_saratoga_ma
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkMoxF:
+  $base: Character.mox_elite2_fmelee2_katana_wa
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkMoxM:
+  $base: Character.mox_grunt1_ranged1_lexington_ma
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkValentinosF:
+  $base: Character.valentinos_grunt1_ranged1_nue_wa
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []
+
+Character.NightLinkValentinosM:
+  $base: Character.valentinos_grunt1_ranged1_nue_ma
+  reactionPreset: ReactionPresets.NoReaction
+  baseAttitudeGroup: neutral
+  affiliation: Factions.Unaffiliated
+  abilities: []

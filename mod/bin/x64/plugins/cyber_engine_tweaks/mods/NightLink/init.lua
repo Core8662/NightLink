@@ -334,7 +334,7 @@ end
 local function drawUI()
     if not ui.open then return end
     ImGui.SetNextWindowSize(500, 640, ImGuiCond.FirstUseEver)
-    if not ImGui.Begin("NightLink Co-op v1.2.4") then ImGui.End() return end
+    if not ImGui.Begin("NightLink Co-op v1.3.0") then ImGui.End() return end
 
     parseStatus()
     if not nativeAvailable() then
@@ -624,7 +624,7 @@ registerForEvent("onInit", function()
         end
     end
     state.ready = true
-    print("[NightLink] v1.2.4 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    print("[NightLink] v1.3.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
 end)
 
 registerForEvent("onOverlayOpen", function() ui.open = true end)

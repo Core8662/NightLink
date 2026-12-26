@@ -23,6 +23,8 @@ MANIFEST_NAME = "manifest.json"
 NIGHTLINK_PATHS: tuple[str, ...] = (
     "red4ext/plugins/NightLink",
     "r6/scripts/NightLink",
+    "r6/tweaks/NightLink",
+    "archive/pc/mod/nightlink_v_puppet.archive",
     "bin/x64/plugins/cyber_engine_tweaks/mods/NightLink",
 )
 
@@ -30,6 +32,8 @@ VANILLA_TARGETS: tuple[str, ...] = (
     "bin/x64/winmm.dll",    # RED4ext loader (disables RED4ext + plugins)
     "bin/x64/version.dll",  # CET loader (disables CET + Lua mods)
     "red4ext/plugins/NightLink",
+    "r6/tweaks/NightLink",
+    "archive/pc/mod/nightlink_v_puppet.archive",
     "bin/x64/plugins/cyber_engine_tweaks/mods/NightLink",
     "r6/scripts",           # Redscript source folder (includes r6/scripts/NightLink)
 )

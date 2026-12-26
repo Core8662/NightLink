@@ -45,7 +45,7 @@ from mod_toggle import (
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
 NIGHTLINK_REPO = "Core8662/NightLink"
-NIGHTLINK_VERSION = "v1.2.4"
+NIGHTLINK_VERSION = "v1.3.0"
 if getattr(sys, "frozen", False):
     _EXE_DIR = Path(sys.executable).resolve().parent
     PROJECT_ROOT = _EXE_DIR.parent if (_EXE_DIR.parent / "mod").is_dir() else _EXE_DIR
@@ -487,15 +487,20 @@ def uninstall_nightlink_mod(game_dir: Path, log_fn: Callable[[str], None]) -> No
     targets = [
         game_dir / "red4ext" / "plugins" / "NightLink",
         game_dir / "r6" / "scripts" / "NightLink",
+        game_dir / "r6" / "tweaks" / "NightLink",
+        game_dir / "archive" / "pc" / "mod" / "nightlink_v_puppet.archive",
         game_dir / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" / "NightLink",
     ]
     removed = 0
     for t in targets:
         if t.exists():
-            shutil.rmtree(t)
+            if t.is_dir():
+                shutil.rmtree(t)
+            else:
+                t.unlink()
             log_fn(f"  Removed {t.relative_to(game_dir)}")
             removed += 1
-    log_fn(f"[OK] Uninstalled NightLink ({removed} folders removed).")
+    log_fn(f"[OK] Uninstalled NightLink ({removed} entries removed).")
 
 
 def query_nightlink_release() -> tuple[str, str, Optional[str]]:

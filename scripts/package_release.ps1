@@ -2,14 +2,14 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $root "dist"
-$stageDir = Join-Path $distDir "stage_NightLink_v1.2.0"
-$zipPath = Join-Path $distDir "NightLink-v1.2.0-CP2077-2.51.zip"
+$stageDir = Join-Path $distDir "stage_NightLink_v1.3.0"
+$zipPath = Join-Path $distDir "NightLink-v1.3.0-CP2077-2.51.zip"
 
 Write-Host "=== [1/4] Building NightLink.dll & nightlink_net_test.exe ==="
 cmd.exe /c (Join-Path $root "scripts\build.bat")
 if ($LASTEXITCODE -ne 0) { throw "C++ build / direct tests failed (exit $LASTEXITCODE)" }
 
-Write-Host "=== [2/4] Testing & Building Rust nightlink_relay.exe (v1.2.0) ==="
+Write-Host "=== [2/4] Testing & Building Rust nightlink_relay.exe (v1.3.0) ==="
 Push-Location (Join-Path $root "relay")
 try {
     cargo test
