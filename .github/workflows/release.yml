@@ -71,7 +71,7 @@ jobs:
       - name: Check Python syntax and run launcher unit tests
         shell: pwsh
         run: |
-          python -m py_compile launcher/nightlink_launcher.py launcher/lua_hotfix.py launcher/tests/test_lua_hotfix.py
+          python -m py_compile launcher/nightlink_launcher.py launcher/lua_hotfix.py launcher/mod_toggle.py launcher/tests/test_lua_hotfix.py launcher/tests/test_mod_toggle.py
           python -m unittest discover -s launcher/tests -v
 
       - name: Check Redscript 0.5.32 static guardrails
