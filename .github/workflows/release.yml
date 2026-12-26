@@ -1,0 +1,272 @@
+name: Windows Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label e.g. v1.2.0 (defaults to semver from Main.cpp)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Create/update a GitHub Release with built assets'
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - 'plugin/**'
+      - 'relay/**'
+      - 'mod/**'
+      - 'launcher/**'
+      - 'scripts/**'
+      - '.github/workflows/release.yml'
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+        run: |
+          $version = ""
+          if ($env:GITHUB_REF_VALUE -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF_VALUE.Substring("refs/tags/".Length)
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $v = $env:INPUT_VERSION.Trim()
+            if (-not $v.StartsWith("v")) { $v = "v$v" }
+            $version = $v
+          } else {
+            $mainCpp = Get-Content -Raw "plugin/src/Main.cpp"
+            if ($mainCpp -match 'RED4EXT_V1_SEMVER\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)') {
+              $version = "v$($Matches[1]).$($Matches[2]).$($Matches[3])-ci"
+            } else {
+              $version = "v0.0.0-ci"
+            }
+          }
+          Write-Host "Resolved version: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Python syntax and run launcher unit tests
+        shell: pwsh
+        run: |
+          python -m py_compile launcher/nightlink_launcher.py launcher/lua_hotfix.py launcher/tests/test_lua_hotfix.py
+          python -m unittest discover -s launcher/tests -v
+
+      - name: Check Redscript 0.5.32 static guardrails
+        shell: python
+        run: |
+          import pathlib, re, sys
+
+          reds_path = pathlib.Path("mod/r6/scripts/NightLink/NightLink.reds")
+          text = reds_path.read_text(encoding="utf-8")
+          errors = []
+          for idx, raw_line in enumerate(text.splitlines(), 1):
+              line = raw_line.split("//", 1)[0]
+              if re.search(r"\bcontinue\s*;", line):
+                  errors.append(f"{reds_path}:{idx}: forbidden 'continue;' keyword in Redscript 0.5.32")
+              if "2147483647ul" in line:
+                  errors.append(f"{reds_path}:{idx}: use 2147483647u instead of 2147483647ul (EntityID.GetHash is Uint32)")
+              if re.search(r"\.force\b", line):
+                  print(f"::warning file={reds_path},line={idx}::Possible removed PhysicalDestructionEvent.force member in CP2077 2.51")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print(f"[OK] Redscript static guardrails passed for {reds_path}")
+
+      - name: Clone RED4ext.SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/WopsS/RED4ext.SDK.git plugin/vendor/RED4ext.SDK
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build NightLink.dll and run Direct-IP C++ tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "build/obj", "build/test", "mod/red4ext/plugins/NightLink" -Force | Out-Null
+
+          $pluginSources = @(Get-ChildItem -Path "plugin/src" -Filter "*.cpp" | ForEach-Object { $_.FullName })
+          $dllArgs = @(
+            "/nologo", "/std:c++20", "/O2", "/EHsc", "/MD", "/W3", "/LD",
+            "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS",
+            "/Iplugin/vendor/RED4ext.SDK/include", "/Iplugin/src"
+          ) + $pluginSources + @(
+            "/Fobuild/obj/",
+            "/Femod/red4ext/plugins/NightLink/NightLink.dll",
+            "/link", "/IMPLIB:build/NightLink.lib", "ws2_32.lib", "user32.lib", "winmm.lib"
+          )
+          Write-Host "Compiling NightLink.dll..."
+          & cl.exe @dllArgs
+          if ($LASTEXITCODE -ne 0) { throw "NightLink.dll compile failed ($LASTEXITCODE)" }
+
+          $testSources = @("plugin/test/net_test.cpp") + @(
+            Get-ChildItem -Path "plugin/src" -Filter "*.cpp" |
+              Where-Object { $_.Name -ne "Main.cpp" } |
+              ForEach-Object { $_.FullName }
+          )
+          $testArgs = @(
+            "/nologo", "/std:c++20", "/O2", "/EHsc", "/MD", "/W3",
+            "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS",
+            "/Iplugin/src"
+          ) + $testSources + @(
+            "/Fobuild/test/",
+            "/Febuild/nightlink_net_test.exe",
+            "/link", "ws2_32.lib", "winmm.lib"
+          )
+          Write-Host "Compiling nightlink_net_test.exe..."
+          & cl.exe @testArgs
+          if ($LASTEXITCODE -ne 0) { throw "nightlink_net_test.exe compile failed ($LASTEXITCODE)" }
+
+          Write-Host "Running Direct-IP loopback tests..."
+          & .\build\nightlink_net_test.exe
+          if ($LASTEXITCODE -ne 0) { throw "Direct-IP tests failed ($LASTEXITCODE)" }
+
+      - name: Test and build Rust relay
+        shell: pwsh
+        run: |
+          Push-Location "relay"
+          try {
+            cargo test
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed ($LASTEXITCODE)" }
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
+            Copy-Item "target/release/nightlink_relay.exe" "nightlink_relay.exe" -Force
+          } finally {
+            Pop-Location
+          }
+
+      - name: Run live Relay integration tests
+        shell: pwsh
+        run: |
+          $relayExe = (Resolve-Path "relay/nightlink_relay.exe").Path
+          $testExe = (Resolve-Path "build/nightlink_net_test.exe").Path
+          $proc = Start-Process -FilePath $relayExe -ArgumentList "--port", "27299" -PassThru -WindowStyle Hidden
+          Start-Sleep -Milliseconds 500
+          try {
+            & $testExe --relay 27299
+            if ($LASTEXITCODE -ne 0) { throw "Live relay integration tests failed ($LASTEXITCODE)" }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+            }
+          }
+
+      - name: Build standalone NightLink_Installer.exe with PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          pyinstaller --noconfirm --clean --onefile --windowed --name NightLink_Installer --paths launcher --distpath launcher launcher/nightlink_launcher.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed ($LASTEXITCODE)" }
+          $exe = Get-Item "launcher/NightLink_Installer.exe"
+          if ($exe.Length -le 1MB) { throw "NightLink_Installer.exe unexpectedly small: $($exe.Length) bytes" }
+          Write-Host "[OK] Built $($exe.FullName) ($($exe.Length) bytes)"
+
+      - name: Package release zip and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $stage = "dist/stage"
+          $zipPath = "dist/NightLink-$($env:RELEASE_VERSION)-CP2077-2.51.zip"
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path $stage, "$stage/relay" -Force | Out-Null
+
+          Copy-Item -Recurse "mod" "$stage/mod"
+          Set-Content -Path "$stage/mod/red4ext/plugins/NightLink/nightlink_version.txt" -Value $env:RELEASE_VERSION -Encoding ASCII
+
+          Copy-Item -Recurse "launcher" "$stage/launcher"
+          foreach ($junk in @("$stage/launcher/cache", "$stage/launcher/backups", "$stage/launcher/__pycache__", "$stage/launcher/tests")) {
+            if (Test-Path $junk) { Remove-Item -Recurse -Force $junk }
+          }
+
+          Copy-Item "relay/nightlink_relay.exe" "$stage/relay/nightlink_relay.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          if (Test-Path "docs/ROADMAP.md") {
+            New-Item -ItemType Directory -Path "$stage/docs" -Force | Out-Null
+            Copy-Item "docs/ROADMAP.md" "$stage/docs/ROADMAP.md"
+          }
+
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stage
+
+          Copy-Item "launcher/NightLink_Installer.exe" "dist/NightLink_Installer.exe" -Force
+
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist/NightLink_Installer.exe").Hash.ToLower()
+          $zipName = Split-Path -Leaf $zipPath
+          @(
+            "$zipHash  $zipName",
+            "$exeHash  NightLink_Installer.exe"
+          ) | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ASCII
+
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightlink-release-assets
+          if-no-files-found: error
+          path: |
+            dist/NightLink-*-CP2077-2.51.zip
+            dist/NightLink_Installer.exe
+            dist/SHA256SUMS.txt
+
+  publish-release:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+
+    steps:
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: nightlink-release-assets
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-and-test.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          ls -la release-assets
+          mapfile -t ASSETS < <(find release-assets -type f | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release asset files found!" >&2
+            exit 1
+          fi
+          if gh release view "$VERSION" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${ASSETS[@]}" -R "$REPO" --clobber
+          else
+            gh release create "$VERSION" "${ASSETS[@]}" -R "$REPO" \
+              --title "NightLink Co-op $VERSION (Cyberpunk 2077 Patch 2.51)" \
+              --generate-notes
+          fi

@@ -5,8 +5,9 @@ Pure Python 3 stdlib (tkinter, urllib, zipfile, json, shutil, pathlib, threading
 No external pip dependencies required.
 
 Usage:
-  python nightlink_launcher.py          # Launch GUI
-  python nightlink_launcher.py --check  # Read-only check of game dir & GitHub 2.51 releases
+  python nightlink_launcher.py                # Launch GUI
+  python nightlink_launcher.py --check        # Read-only check of game dir & GitHub 2.51 releases
+  python nightlink_launcher.py --hotfix-lua   # Live-update only CET Lua scripts from GitHub
 """
 
 from __future__ import annotations
@@ -27,6 +28,12 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+from lua_hotfix import (
+    hotfix_lua_from_github,
+    is_cyberpunk_running,
+    read_installed_nightlink_version,
+)
 
 APP_TITLE = "NightLink Co-op Installer (Patch 2.51)"
 NIGHTLINK_REPO = "Core8662/NightLink"
@@ -444,9 +451,9 @@ def install_all_deps_and_mod(
     log_fn(f"[DONE] All dependencies + NightLink installed! Backups saved to {backup_dir}")
 
 
-def run_cli_check() -> int:
+def run_cli_check(game_dir_override: Optional[Path] = None) -> int:
     print(f"=== {APP_TITLE} — Read-Only Check ===")
-    game_dir = detect_game_dir()
+    game_dir = game_dir_override or detect_game_dir()
     if game_dir:
         exe = game_dir / "bin" / "x64" / "Cyberpunk2077.exe"
         exe_ver = get_pe_version(exe)
@@ -470,17 +477,50 @@ def run_cli_check() -> int:
     return 0
 
 
+def run_cli_hotfix_lua(ref: str, game_dir_override: Optional[Path] = None, force: bool = False) -> int:
+    print(f"=== {APP_TITLE} — Hotfix Lua (Live) ===")
+    game_dir = game_dir_override or detect_game_dir()
+    if not game_dir or not (game_dir / "bin" / "x64" / "Cyberpunk2077.exe").exists():
+        print("[ERROR] Cyberpunk 2077 directory not found. Pass --game-dir PATH.")
+        return 1
+    if is_cyberpunk_running():
+        print("Cyberpunk 2077 is running — hotfixing Lua only (DLL/Redscript untouched).")
+    installed_hint = (
+        read_installed_nightlink_version(game_dir)
+        or get_pe_version(game_dir / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+    )
+    try:
+        report = hotfix_lua_from_github(
+            game_dir,
+            NIGHTLINK_REPO,
+            ref,
+            BACKUP_ROOT,
+            USER_AGENT,
+            print,
+            force=force,
+            confirm_on_warning=None,
+            installed_version_hint=installed_hint,
+        )
+    except Exception as e:
+        print(f"[ERROR] {e}")
+        return 1
+    if not report.applied:
+        return 2
+    return 0
+
+
 def run_gui() -> None:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("760x560")
-    root.minsize(680, 480)
+    root.geometry("780x580")
+    root.minsize(700, 500)
 
     detected = detect_game_dir()
     game_var = tk.StringVar(value=str(detected) if detected else "")
+    lua_ref_var = tk.StringVar(value="main")
     deps_state: list[Dependency] = []
 
     top = ttk.Frame(root, padding=10)
@@ -510,8 +550,10 @@ def run_gui() -> None:
     tree.column("status", width=260)
     tree.pack(fill=tk.BOTH, expand=True)
 
-    btn_frame = ttk.Frame(root, padding=(10, 4))
-    btn_frame.pack(fill=tk.X)
+    btn_row1 = ttk.Frame(root, padding=(10, 4, 10, 2))
+    btn_row1.pack(fill=tk.X)
+    btn_row2 = ttk.Frame(root, padding=(10, 2, 10, 4))
+    btn_row2.pack(fill=tk.X)
 
     log_box = scrolledtext.ScrolledText(root, height=11, state=tk.DISABLED, font=("Consolas", 9))
     log_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
@@ -546,10 +588,38 @@ def run_gui() -> None:
             return None
         return p
 
+    def ensure_game_closed(action_name: str) -> bool:
+        if is_cyberpunk_running():
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Cyberpunk2077.exe is currently running.\n\n"
+                f"Windows locks NightLink.dll and Redscript only compiles on game launch, "
+                f"so '{action_name}' cannot run safely while the game is open.\n\n"
+                "Close Cyberpunk 2077 first, or click 'Hotfix Lua (Live)' for Lua-only fixes.",
+            )
+            log_ui(f"[BLOCKED] Close Cyberpunk 2077 before running '{action_name}'.")
+            return False
+        return True
+
+    def ask_yes_no_threadsafe(title: str, message: str) -> bool:
+        done = threading.Event()
+        answer = [False]
+
+        def _prompt() -> None:
+            try:
+                answer[0] = bool(messagebox.askyesno(title, message))
+            finally:
+                done.set()
+
+        root.after(0, _prompt)
+        done.wait()
+        return answer[0]
+
     def set_busy(busy: bool) -> None:
         st = tk.DISABLED if busy else tk.NORMAL
         for b in buttons:
             root.after(0, lambda btn=b, state=st: btn.configure(state=state))
+        root.after(0, lambda state=st: ref_entry.configure(state=state))
 
     def do_check() -> None:
         gd = get_valid_game_dir()
@@ -563,10 +633,16 @@ def run_gui() -> None:
             exe_ver = get_pe_version(gd / "bin" / "x64" / "Cyberpunk2077.exe")
             log_ui(f"Game EXE: {exe_ver}")
             nl_tag, nl_url, nl_err = query_nightlink_release()
-            nl_inst = get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll") or "Not installed"
+            nl_file_ver = read_installed_nightlink_version(gd)
+            nl_inst = (
+                nl_file_ver
+                or get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+                or "Not installed"
+            )
+            current_ver = nl_file_ver or NIGHTLINK_VERSION
             if nl_err:
                 nl_st = (nl_inst, nl_tag, f"GitHub check failed ({nl_err})")
-            elif nl_url and nl_tag != NIGHTLINK_VERSION:
+            elif nl_url and nl_tag != current_ver:
                 nl_st = (nl_inst, nl_tag, f"Update available ({nl_tag})")
                 log_ui(f"[UPDATE] NightLink {nl_tag} available on GitHub!")
             else:
@@ -579,7 +655,7 @@ def run_gui() -> None:
 
     def do_install_all() -> None:
         gd = get_valid_game_dir()
-        if not gd:
+        if not gd or not ensure_game_closed("Install / Update All (2.51)"):
             return
         if not messagebox.askyesno(
             APP_TITLE,
@@ -606,7 +682,7 @@ def run_gui() -> None:
 
     def do_install_mod_only() -> None:
         gd = get_valid_game_dir()
-        if not gd:
+        if not gd or not ensure_game_closed("Update NightLink (GitHub)"):
             return
         set_busy(True)
 
@@ -620,9 +696,52 @@ def run_gui() -> None:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def do_uninstall() -> None:
+    def do_hotfix_lua() -> None:
         gd = get_valid_game_dir()
         if not gd:
+            return
+        ref = lua_ref_var.get().strip() or "main"
+        set_busy(True)
+
+        def worker() -> None:
+            try:
+                if is_cyberpunk_running():
+                    log_ui("Cyberpunk 2077 is running — hotfixing Lua only (DLL/Redscript untouched).")
+                installed_hint = (
+                    read_installed_nightlink_version(gd)
+                    or get_pe_version(gd / "red4ext" / "plugins" / "NightLink" / "NightLink.dll")
+                )
+
+                def confirm_cb(warnings: list[str]) -> bool:
+                    bullet_list = "\n".join(f"• {w}" for w in warnings)
+                    return ask_yes_no_threadsafe(
+                        APP_TITLE,
+                        "Compatibility warning detected for live Lua hotfix:\n\n"
+                        f"{bullet_list}\n\n"
+                        "Apply Lua-only files anyway?",
+                    )
+
+                hotfix_lua_from_github(
+                    gd,
+                    NIGHTLINK_REPO,
+                    ref,
+                    BACKUP_ROOT,
+                    USER_AGENT,
+                    log_ui,
+                    force=False,
+                    confirm_on_warning=confirm_cb,
+                    installed_version_hint=installed_hint,
+                )
+            except Exception as e:
+                log_ui(f"[ERROR] {e}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_uninstall() -> None:
+        gd = get_valid_game_dir()
+        if not gd or not ensure_game_closed("Uninstall NightLink"):
             return
         if not messagebox.askyesno(APP_TITLE, "Remove NightLink mod files from the game directory?"):
             return
@@ -644,8 +763,12 @@ def run_gui() -> None:
             return
         exe = gd / "bin" / "x64" / "Cyberpunk2077.exe"
         try:
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
-            log_ui(f"Launched {exe}")
+            if os.name == "nt" and "steamapps" in str(gd).lower():
+                os.startfile("steam://rungameid/1091500")  # type: ignore[attr-defined]
+                log_ui("Launched Cyberpunk 2077 via Steam (steam://rungameid/1091500).")
+            else:
+                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+                log_ui(f"Launched {exe}")
         except Exception as e:
             log_ui(f"[ERROR] Could not launch game: {e}")
 
@@ -660,16 +783,27 @@ def run_gui() -> None:
         except Exception as e:
             log_ui(f"[ERROR] Could not start relay: {e}")
 
-    buttons = [
-        ttk.Button(btn_frame, text="Check Status", command=do_check),
-        ttk.Button(btn_frame, text="Install / Update All (2.51)", command=do_install_all),
-        ttk.Button(btn_frame, text="Update NightLink (GitHub)", command=do_install_mod_only),
-        ttk.Button(btn_frame, text="Uninstall NightLink", command=do_uninstall),
-        ttk.Button(btn_frame, text="Start Relay (27078)", command=do_start_relay),
-        ttk.Button(btn_frame, text="Launch CP2077", command=do_launch),
+    row1_buttons = [
+        ttk.Button(btn_row1, text="Check Status", command=do_check),
+        ttk.Button(btn_row1, text="Install / Update All (2.51)", command=do_install_all),
+        ttk.Button(btn_row1, text="Update NightLink (GitHub)", command=do_install_mod_only),
+        ttk.Button(btn_row1, text="Hotfix Lua (Live)", command=do_hotfix_lua),
     ]
-    for b in buttons:
+    for b in row1_buttons:
         b.pack(side=tk.LEFT, padx=3)
+    ttk.Label(btn_row1, text="Ref:").pack(side=tk.LEFT, padx=(6, 2))
+    ref_entry = ttk.Entry(btn_row1, textvariable=lua_ref_var, width=12)
+    ref_entry.pack(side=tk.LEFT, padx=2)
+
+    row2_buttons = [
+        ttk.Button(btn_row2, text="Uninstall NightLink", command=do_uninstall),
+        ttk.Button(btn_row2, text="Start Relay (27078)", command=do_start_relay),
+        ttk.Button(btn_row2, text="Launch CP2077", command=do_launch),
+    ]
+    for b in row2_buttons:
+        b.pack(side=tk.LEFT, padx=3)
+
+    buttons = row1_buttons + row2_buttons
 
     if detected:
         log_ui(f"Auto-detected Cyberpunk 2077: {detected}")
@@ -687,9 +821,32 @@ def main() -> int:
         action="store_true",
         help="Read-only check of game directory, built NightLink.dll, and GitHub 2.51 releases",
     )
+    parser.add_argument(
+        "--hotfix-lua",
+        action="store_true",
+        help="Live-update only CET Lua scripts from GitHub (safe while Cyberpunk 2077 is open)",
+    )
+    parser.add_argument(
+        "--ref",
+        default="main",
+        help="GitHub branch, tag, or commit SHA to pull Lua scripts from (default: main)",
+    )
+    parser.add_argument(
+        "--game-dir",
+        type=Path,
+        default=None,
+        help="Override auto-detected Cyberpunk 2077 directory for CLI commands",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Proceed with --hotfix-lua even if native DLL or Redscript drift warning is detected",
+    )
     args = parser.parse_args()
     if args.check:
-        return run_cli_check()
+        return run_cli_check(game_dir_override=args.game_dir)
+    if args.hotfix_lua:
+        return run_cli_hotfix_lua(ref=args.ref, game_dir_override=args.game_dir, force=args.force)
     run_gui()
     return 0
 
