@@ -166,12 +166,46 @@ function M.tick(dt, now, puppets)
     puppets.setState(M.PEER_ID, x, y, z, yaw, vx, vy, vz, flags, now)
 end
 
-function M.drawTab(puppets, state, sync, appearance, world, combat)
+function M.drawTab(puppets, state, sync, appearance, world, combat, npcs)
     -- Multiplayer live debug tools (for player + player sessions)
     ImGui.TextColored(0.96, 0.24, 0.31, 1.0, "MULTIPLAYER DEBUG (LIVE PEERS)")
     if state then
         ImGui.TextDisabled(string.format("role=%s | peers=%d | ping=%dms | %.2f ms/frame",
             tostring(state.role), state.peerCount or 0, state.pingMs or 0, state.avgFrameMs or 0))
+    end
+    if type(NightLink_NetStats) == "function" then
+        local okN, raw = pcall(NightLink_NetStats)
+        if okN and type(raw) == "string" and raw ~= "" then
+            local parts = {}
+            local s = 1
+            while true do
+                local idx = string.find(raw, "|", s, true)
+                if not idx then table.insert(parts, string.sub(raw, s)); break end
+                table.insert(parts, string.sub(raw, s, idx - 1))
+                s = idx + 1
+            end
+            ImGui.TextDisabled(string.format("Net: loss=%s%% | tx=%s kbps | rx=%s kbps | jitter=%s ms",
+                parts[1] or "0.0", parts[2] or "0.0", parts[3] or "0.0", parts[4] or "0"))
+        end
+    end
+    if npcs then
+        ImGui.TextDisabled(string.format("NPC Sync: hostActive=%d | guestMirrors=%d",
+            npcs.hostActiveCount or 0, npcs.count and npcs.count() or 0))
+    end
+    if combat then
+        local sbVal, sbCh = ImGui.Checkbox("Show PvP Scoreboard", combat.showScoreboard == true)
+        if sbCh then combat.showScoreboard = sbVal end
+        ImGui.SameLine()
+        if ImGui.Button("Reset Stats##dbg") and combat.resetStats then combat.resetStats() end
+        if combat.showScoreboard and combat.stats then
+            local anyStat = false
+            for _, st in pairs(combat.stats) do
+                anyStat = true
+                ImGui.TextDisabled(string.format("  %-14s | Downs: %d | Revives: %d | Dmg: %.0f%%",
+                    tostring(st.name), st.downs or 0, st.revives or 0, st.damage or 0))
+            end
+            if not anyStat then ImGui.TextDisabled("  No PvP stats recorded yet.") end
+        end
     end
     local connected = state and state.connected == true
     if ImGui.Button("Bring All Players to Me", 180, 0) then

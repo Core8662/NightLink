@@ -1,6 +1,6 @@
--- NightLink v0.2 - Remote player puppet manager (Codeware DynamicEntitySystem)
--- Supports gender-specific puppets, clothing sync, weapon swaps, crouch/aim/locomotion/downed
--- animation hints, and hiding the foot puppet while driving a synced vehicle.
+-- NightLink v1.2.0 - Remote player puppet manager (Codeware DynamicEntitySystem)
+-- Supports selectable non-story combat NPC presets, gender-specific puppets, clothing sync,
+-- weapon swaps, directional armed strafing, 60 Hz LookAt aim tracking, and clean vehicle seating.
 
 local M = {}
 
@@ -10,22 +10,37 @@ M.CANDIDATES = {
     F = {
         "Character.afterlife_merc_netrunner_wa",
         "Character.tyger_claws_grunt1_ranged1_lexington_wa",
-        "Character.Panam",
     },
     M = {
         "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
         "Character.tyger_claws_grunt1_ranged1_lexington_ma",
-        "Character.Takemura",
     },
 }
 
+M.PRESETS = {
+    { label = "Afterlife Netrunner", F = "Character.afterlife_merc_netrunner_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
+    { label = "Tyger Claws Merc", F = "Character.tyger_claws_grunt1_ranged1_lexington_wa", M = "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma" },
+    { label = "Militech Soldier", F = "Character.militech_ranger1_ranged1_saratoga_wa", M = "Character.militech_ranger1_ranged1_saratoga_ma" },
+    { label = "Mox Guard", F = "Character.mox_elite2_fmelee2_katana_wa", M = "Character.mox_grunt1_ranged1_lexington_ma" },
+    { label = "Arasaka Agent", F = "Character.arasaka_agent_ranged1_yukimura_wa", M = "Character.arasaka_agent_ranged1_yukimura_ma" },
+}
+
 M.pvpMode = false
-M.puppets = {} -- [peerId] = { id, gender, lookItems, pendingLook, ... }
-M.pendingMeta = {} -- [peerId] = { gender, lookItems, weapon } buffered before first state packet spawns puppet
+M.puppets = {} -- [peerId] = { id, gender, presetIdx, lookItems, pendingLook, ... }
+M.pendingMeta = {} -- [peerId] = { gender, presetIdx, lookItems, weapon } buffered before first state packet spawns puppet
 M.resolvedRecord = {}
 
-local function resolveRecord(gender)
+local function resolveRecord(gender, presetIdx)
     gender = (gender == "M") and "M" or "F"
+    local pIdx = tonumber(presetIdx) or 1
+    if pIdx < 1 or pIdx > #M.PRESETS then pIdx = 1 end
+    -- Always honor explicit preset selection (1..5) first
+    local preset = M.PRESETS[pIdx]
+    local cand = preset and preset[gender]
+    if cand then
+        local okP, recP = pcall(function() return TweakDB:GetRecord(cand) end)
+        if okP and recP then return cand end
+    end
     if M.resolvedRecord[gender] then return M.resolvedRecord[gender] end
     for _, recName in ipairs(M.CANDIDATES[gender]) do
         local ok, rec = pcall(function() return TweakDB:GetRecord(recName) end)
@@ -34,7 +49,7 @@ local function resolveRecord(gender)
             return recName
         end
     end
-    local fallback = M.CANDIDATES[gender][2]
+    local fallback = M.CANDIDATES[gender][1]
     M.resolvedRecord[gender] = fallback
     return fallback
 end
@@ -429,8 +444,21 @@ local function applyLocomotion(ent, p, speed, useNormalTree, dt)
                 elseif speed >= 2.2 then style = 3  -- jog
                 elseif moving then style = 2        -- walk
                 end
+                local actionCode = 0
+                if moving then
+                    local rad = (p.yaw or 0) * math.pi / 180.0
+                    local fx, fy = -math.sin(rad), math.cos(rad)
+                    local rx, ry = math.cos(rad), math.sin(rad)
+                    local fwd = (p.vx or 0) * fx + (p.vy or 0) * fy
+                    local right = (p.vx or 0) * rx + (p.vy or 0) * ry
+                    if math.abs(fwd) >= math.abs(right) then
+                        actionCode = (fwd >= 0.0) and 3 or 6 -- Forward (3) / Backward (6)
+                    else
+                        actionCode = (right >= 0.0) and 9 or 8 -- StrafeRight (9) / StrafeLeft (8)
+                    end
+                end
                 p.locoTime = moving and ((p.locoTime or 0) + (dt or 0)) or 0
-                setEnumField(p.locoNorm, "action", "animMotionTableAction", moving and 3 or 0)
+                setEnumField(p.locoNorm, "action", "animMotionTableAction", actionCode)
                 setEnumField(p.locoNorm, "style", "animLocomotion_Style", style)
                 p.locoNorm.animationPlaybackTime = p.locoTime
                 p.locoNorm.speedProgress = math.min(speed / 7.0, 1.0)
@@ -457,6 +485,78 @@ local function applyLocomotion(ent, p, speed, useNormalTree, dt)
             p.locoCrowdAnim.animScale = 1.0
             AnimationControllerComponent.ApplyFeature(ent, CName.new("crowdAnimFeature"), p.locoCrowdAnim)
         end
+    end)
+end
+
+local function clearAimLookAt(p, ent)
+    if not p.lookAtActive then return end
+    p.lookAtActive = false
+    if ent then
+        if p.lookAtRefs then
+            for _, ref in ipairs(p.lookAtRefs) do
+                pcall(function()
+                    local rm = LookAtRemoveEvent.new()
+                    rm.lookAtRef = ref
+                    rm.hasOutTransition = false
+                    ent:QueueEvent(rm)
+                end)
+            end
+        else
+            pcall(function()
+                ent:QueueEvent(LookAtRemoveAllEvent.new())
+            end)
+        end
+    end
+    p.lookAtRefs = nil
+end
+
+local function updateAimLookAt(p, ent, active, dt)
+    if not active then
+        clearAimLookAt(p, ent)
+        return
+    end
+    p.lookAtTimer = (p.lookAtTimer or 0) + (dt or 0)
+    if p.lookAtActive and p.lookAtTimer < 0.05 then return end
+    p.lookAtTimer = 0
+    local yawRad = (p.yaw or 0) * math.pi / 180.0
+    local pitchRad = math.max(-1.2, math.min(1.2, (p.pitch or 0) * math.pi / 180.0))
+    local cp = math.cos(pitchRad)
+    local fx = -math.sin(yawRad) * cp
+    local fy = math.cos(yawRad) * cp
+    local fz = math.sin(pitchRad)
+    local tx = (p.x or 0) + fx * 25.0
+    local ty = (p.y or 0) + fy * 25.0
+    local tz = (p.z or 0) + 1.5 + fz * 25.0
+    local target = Vector4.new(tx, ty, tz, 1.0)
+    pcall(function()
+        -- Remove previous static look-at requests so LookAtComponent never leaks/stacks
+        if p.lookAtRefs then
+            for _, ref in ipairs(p.lookAtRefs) do
+                local rm = LookAtRemoveEvent.new()
+                rm.lookAtRef = ref
+                rm.hasOutTransition = false
+                ent:QueueEvent(rm)
+            end
+        end
+        local newRefs = {}
+        for _, partName in ipairs({ "RightHand", "Eyes" }) do
+            local ev = LookAtAddEvent.new()
+            ev.bodyPart = CName.new(partName)
+            ev:SetStaticTarget(target)
+            ev.request.transitionSpeed = 120.0
+            ev.request.hasOutTransition = false
+            ev.request.limits.softLimitDegrees = 180.0
+            ev.request.limits.hardLimitDegrees = 180.0
+            ev.request.limits.hardLimitDistance = 1000.0
+            ev.request.limits.backLimitDegrees = 180.0
+            ev.request.calculatePositionInParentSpace = false
+            ent:QueueEvent(ev)
+            if ev.outLookAtRef then
+                table.insert(newRefs, ev.outLookAtRef)
+            end
+        end
+        p.lookAtRefs = newRefs
+        p.lookAtActive = true
     end)
 end
 
@@ -622,13 +722,14 @@ local function applyClothingOnPuppet(ent, items)
     end
 end
 
-function M.spawn(peerId, x, y, z, yaw, gender)
+function M.spawn(peerId, x, y, z, yaw, gender, presetIdx)
     local meta = M.pendingMeta[peerId]
     local prev = M.puppets[peerId]
     gender = (gender == "M" or gender == "F") and gender or (meta and meta.gender) or "F"
     if not (prev and prev.gender) and meta and meta.gender then
         gender = meta.gender
     end
+    local pIdx = tonumber(presetIdx) or (prev and prev.presetIdx) or (meta and meta.presetIdx) or 1
     local keepWeapon = (prev and prev.weapon) or (meta and meta.weapon) or nil
     local keepItems = (prev and prev.lookItems) or (meta and meta.lookItems) or nil
     if prev then
@@ -644,7 +745,7 @@ function M.spawn(peerId, x, y, z, yaw, gender)
         return false
     end
 
-    local recName = resolveRecord(gender)
+    local recName = resolveRecord(gender, pIdx)
     local spec = DynamicEntitySpec.new()
     local okRec = pcall(function() spec.recordID = TweakDBID.new(recName) end)
     if not okRec then
@@ -668,10 +769,11 @@ function M.spawn(peerId, x, y, z, yaw, gender)
     M.puppets[peerId] = {
         id = id,
         gender = gender,
+        presetIdx = pIdx,
         lookItems = keepItems,
         pendingLook = (keepItems ~= nil),
-        x = x or 0, y = y or 0, z = z or 0, yaw = yaw or 0,
-        tx = x or 0, ty = y or 0, tz = z or 0, tyaw = yaw or 0,
+        x = x or 0, y = y or 0, z = z or 0, yaw = yaw or 0, pitch = 0,
+        tx = x or 0, ty = y or 0, tz = z or 0, tyaw = yaw or 0, tpitch = 0,
         vx = 0, vy = 0, vz = 0,
         flags = 0,
         weapon = keepWeapon,
@@ -683,35 +785,42 @@ function M.spawn(peerId, x, y, z, yaw, gender)
         loggedEnt = false,
         moveOff = false,
         loggedLoco = false,
+        wasInVehicle = false,
+        lookAtActive = false,
         peerId = peerId,
     }
     return true
 end
 
-function M.setState(peerId, x, y, z, yaw, vx, vy, vz, flags, now)
+function M.setState(peerId, x, y, z, yaw, vx, vy, vz, flags, now, pitch)
     local p = M.puppets[peerId]
     if not p then
         if not M.spawn(peerId, x, y, z, yaw, "F") then return end
         p = M.puppets[peerId]
     end
     p.tx, p.ty, p.tz, p.tyaw = x, y, z, yaw
+    if pitch ~= nil then p.tpitch = pitch end
     p.vx, p.vy, p.vz = vx or 0, vy or 0, vz or 0
     p.flags = flags or 0
     p.lastStateAt = now or 0
 end
 
-function M.setLook(peerId, gender, items)
+function M.setLook(peerId, gender, items, presetIdx)
     peerId = tonumber(peerId)
     if not peerId then return end
     gender = (gender == "M") and "M" or "F"
+    local pIdx = tonumber(presetIdx) or 1
     M.pendingMeta[peerId] = M.pendingMeta[peerId] or {}
     M.pendingMeta[peerId].gender = gender
+    M.pendingMeta[peerId].presetIdx = pIdx
     M.pendingMeta[peerId].lookItems = items
     local p = M.puppets[peerId]
     if not p then return end
-    if p.gender ~= gender then
+    if p.gender ~= gender or (p.presetIdx or 1) ~= pIdx then
         -- Defer respawn by 0.1s so DeleteEntity commits before CreateEntity
         if p.id then
+            local ent = Game.FindEntityByID(p.id)
+            if ent then clearAimLookAt(p, ent) end
             pcall(function()
                 local des = Game.GetDynamicEntitySystem()
                 if des then des:DeleteEntity(p.id) end
@@ -719,6 +828,7 @@ function M.setLook(peerId, gender, items)
             p.id = nil
         end
         p.gender = gender
+        p.presetIdx = pIdx
         p.cooldown = 0.1
         p.missingTimer = 0
         p.setupDone = false
@@ -742,6 +852,10 @@ function M.despawn(peerId)
     M.pendingMeta[peerId] = nil
     local p = M.puppets[peerId]
     if not p then return end
+    if p.id then
+        local ent = Game.FindEntityByID(p.id)
+        if ent then clearAimLookAt(p, ent) end
+    end
     M.puppets[peerId] = nil
     pcall(function()
         local des = Game.GetDynamicEntitySystem()
@@ -764,7 +878,7 @@ local function hasBit(flags, mask)
     return (math.floor((flags or 0) / mask) % 2) == 1
 end
 
-function M.update(dt, now, interpDelayMs)
+function M.update(dt, now, interpDelayMs, vehicles)
     local tp = Game.GetTeleportationFacility()
     if not tp then return end
     local alpha = math.min(1.0, (dt or 0.016) * 14.0)
@@ -776,7 +890,7 @@ function M.update(dt, now, interpDelayMs)
             p.cooldown = p.cooldown - (dt or 0)
             if p.cooldown <= 0 then
                 p.cooldown = nil
-                M.spawn(peerId, p.x, p.y, p.z, p.yaw, p.gender)
+                M.spawn(peerId, p.x, p.y, p.z, p.yaw, p.gender, p.presetIdx)
             end
         elseif p.id then
         local ent = Game.FindEntityByID(p.id)
@@ -825,9 +939,10 @@ function M.update(dt, now, interpDelayMs)
                     if #parts >= 9 then
                         p.tx, p.ty, p.tz = tonumber(parts[1]) or p.tx, tonumber(parts[2]) or p.ty, tonumber(parts[3]) or p.tz
                         p.tyaw = tonumber(parts[4]) or p.tyaw
+                        p.tpitch = tonumber(parts[5]) or p.tpitch or 0
                         p.vx, p.vy, p.vz = tonumber(parts[6]) or p.vx, tonumber(parts[7]) or p.vy, tonumber(parts[8]) or p.vz
                         p.flags = tonumber(parts[9]) or p.flags
-                        p.x, p.y, p.z, p.yaw = p.tx, p.ty, p.tz, p.tyaw
+                        p.x, p.y, p.z, p.yaw, p.pitch = p.tx, p.ty, p.tz, p.tyaw, p.tpitch
                         gotInterp = true
                     end
                 end
@@ -835,13 +950,46 @@ function M.update(dt, now, interpDelayMs)
 
             local inVehicle = hasBit(p.flags, 2)
             if inVehicle then
-                local okV = setPuppetTransform(ent, p.tx, p.ty, p.tz - 6.0, p.tyaw)
-                if not okV then
-                    pcall(function()
-                        tp:Teleport(ent, Vector4.new(p.tx, p.ty, p.tz - 6.0, 1), EulerAngles.new(0, 0, p.tyaw))
-                    end)
+                clearAimLookAt(p, ent)
+                local v = vehicles and vehicles.vehicles and vehicles.vehicles[peerId]
+                local vehEnt = v and v.id and Game.FindEntityByID(v.id)
+                if v and vehEnt then
+                    if not p.wasInVehicle then
+                        p.wasInVehicle = true
+                        setAnimWrapper(ent, "inVehicle", 1.0)
+                        setAnimWrapper(ent, "seat_front_left", 1.0)
+                        setNpcStateEnum(p, ent, "stanceState", gamedataNPCStanceState.Stand, true)
+                    end
+                    local vyaw = v.yaw or p.tyaw or 0
+                    local rad = vyaw * math.pi / 180.0
+                    local lx, ly = -math.cos(rad), -math.sin(rad)
+                    local sx = (v.x or p.tx) + lx * 0.42
+                    local sy = (v.y or p.ty) + ly * 0.42
+                    local sz = (v.z or p.tz) + 0.48
+                    local okV = setPuppetTransform(ent, sx, sy, sz, vyaw)
+                    if not okV then
+                        pcall(function()
+                            tp:Teleport(ent, Vector4.new(sx, sy, sz, 1), EulerAngles.new(0, 0, vyaw))
+                        end)
+                    end
+                else
+                    -- Vehicle not streamed yet: keep puppet cleanly hidden below ground
+                    local okV = setPuppetTransform(ent, p.tx, p.ty, p.tz - 6.0, p.tyaw)
+                    if not okV then
+                        pcall(function()
+                            tp:Teleport(ent, Vector4.new(p.tx, p.ty, p.tz - 6.0, 1), EulerAngles.new(0, 0, p.tyaw))
+                        end)
+                    end
                 end
             else
+                if p.wasInVehicle then
+                    p.wasInVehicle = false
+                    setAnimWrapper(ent, "inVehicle", 0.0)
+                    setAnimWrapper(ent, "seat_front_left", 0.0)
+                    p.lastCrouch = nil
+                    setNpcStateEnum(p, ent, "stanceState", gamedataNPCStanceState.Stand, true)
+                end
+
                 if not gotInterp then
                     local age = math.max(0.0, math.min(0.15, (now or 0) - p.lastStateAt))
                     local gx = p.tx + p.vx * age
@@ -849,12 +997,13 @@ function M.update(dt, now, interpDelayMs)
                     local gz = p.tz + p.vz * age
                     local dx, dy, dz = gx - p.x, gy - p.y, gz - p.z
                     if (dx * dx + dy * dy + dz * dz) > 400.0 then
-                        p.x, p.y, p.z, p.yaw = gx, gy, gz, p.tyaw
+                        p.x, p.y, p.z, p.yaw, p.pitch = gx, gy, gz, p.tyaw, (p.tpitch or 0)
                     else
                         p.x = p.x + dx * alpha
                         p.y = p.y + dy * alpha
                         p.z = p.z + dz * alpha
                         p.yaw = lerpAngleDeg(p.yaw, p.tyaw, alpha)
+                        p.pitch = (p.pitch or 0) + ((p.tpitch or 0) - (p.pitch or 0)) * alpha
                     end
                 end
 
@@ -882,6 +1031,7 @@ function M.update(dt, now, interpDelayMs)
                 updateStanceAndExplore(p, ent, crouch, sliding, jumping, sprinting, dt)
                 updateCombatUpperBody(p, ent, weaponDrawn, aiming, shooting, reloading, melee, dt)
                 applyLocomotion(ent, p, downed and 0.0 or speed, useNormalTree, dt)
+                updateAimLookAt(p, ent, (aiming or shooting or ((p.shotPulseTimer or 0) > 0)) and not downed and not reloading, dt)
 
                 p.threatTimer = (p.threatTimer or 0) + (dt or 0)
                 if p.threatTimer >= 2.0 then

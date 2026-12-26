@@ -1,17 +1,19 @@
--- NightLink v1.0.0 - Shared Police Heat & World Device sync.
+-- NightLink v1.2.0 - Shared Police Heat, Door, Lift/Hackable Device & Destructible Prop sync.
 
 local M = {}
 
 M.heatSyncEnabled = false -- independent wanted levels per player by default
 M.doorSyncEnabled = true
+M.deviceSyncEnabled = true
 M.propSyncEnabled = true
 M.lastHeat = -1
 M.lastOwnStars = -1
 M.heatTimer = 0
 M.HEAT_INTERVAL = 1.0
 M.suppressHeatUntil = 0
-M.suppressDoors = {} -- [doorHashStr] = expiryClock
-M.recentProps = {}   -- [key] = expiryClock
+M.suppressDoors = {}   -- [doorHashStr] = expiryClock
+M.suppressDevices = {} -- [devHashStr] = expiryClock
+M.recentProps = {}     -- [key] = expiryClock
 M.PROP_TTL = 5.0
 
 local function propKey(kind, hash, x, y, z)
@@ -41,6 +43,24 @@ function M.tick(dt, now, isHost, connected)
             if bar then
                 local hash = string.sub(ev, 1, bar - 1)
                 local exp = M.suppressDoors[hash]
+                if not (exp and (now or 0) < exp) then
+                    pcall(NightLink_SendEvent, "device", ev)
+                end
+            end
+        end
+    end
+
+    -- Drain local lift & hackable device state events captured by @wrapMethod(ScriptableDeviceComponentPS)
+    if M.deviceSyncEnabled then
+        for _ = 1, 8 do
+            local okDev, ev = pcall(function() return NightLinkBridge.PopDeviceEvent() end)
+            if not (okDev and type(ev) == "string" and ev ~= "") then break end
+            -- Format: "dev|hash|stateInt" or "lift|hash|floor"
+            local p1 = string.find(ev, "|", 1, true)
+            local p2 = p1 and string.find(ev, "|", p1 + 1, true)
+            if p1 and p2 then
+                local hash = string.sub(ev, p1 + 1, p2 - 1)
+                local exp = M.suppressDevices[hash]
                 if not (exp and (now or 0) < exp) then
                     pcall(NightLink_SendEvent, "device", ev)
                 end
@@ -112,6 +132,23 @@ function M.handleDevice(payload, pushChat, senderName, now)
     local bar = string.find(payload, "|", 1, true)
     local dev = bar and string.sub(payload, 1, bar - 1) or payload
     local act = bar and string.sub(payload, bar + 1) or "1"
+    if (dev == "dev" or dev == "lift") and M.deviceSyncEnabled then
+        local bar2 = string.find(act, "|", 1, true)
+        if bar2 then
+            local hashStr = string.sub(act, 1, bar2 - 1)
+            local valNum = tonumber(string.sub(act, bar2 + 1)) or 0
+            local devHash = tonumber(hashStr)
+            if devHash and devHash > 0 then
+                M.suppressDevices[hashStr] = (now or 0) + 1.5
+                if dev == "dev" then
+                    pcall(function() NightLinkBridge.ApplyDeviceState(math.floor(devHash), math.floor(valNum)) end)
+                elseif pushChat then
+                    pushChat(string.format("* %s moved elevator to floor %d", senderName or "Player", math.floor(valNum)))
+                end
+                return
+            end
+        end
+    end
     local doorHash = tonumber(dev)
     if M.doorSyncEnabled and doorHash and doorHash > 0 then
         M.suppressDoors[dev] = (now or 0) + 1.5
@@ -156,7 +193,6 @@ function M.handlePropBreak(payload)
             else
                 local evt = PhysicalDestructionEvent.new()
                 evt.levelOfDestruction = level > 0 and level or 1
-                evt.force = 100.0
                 obj:QueueEvent(evt)
             end
             NightLinkPropBridge.SetSuppress(false)
@@ -174,6 +210,7 @@ function M.reset()
     M.heatTimer = 0
     M.suppressHeatUntil = 0
     M.suppressDoors = {}
+    M.suppressDevices = {}
     M.recentProps = {}
 end
 

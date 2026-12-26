@@ -1,0 +1,72 @@
+name: NightLink CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Python launcher syntax
+        shell: pwsh
+        run: python -m py_compile launcher/nightlink_launcher.py
+
+      - name: Check Redscript guardrails
+        shell: pwsh
+        run: |
+          $reds = Get-Content -Raw mod/r6/scripts/NightLink/NightLink.reds
+          if ($reds -match '\bcontinue\s*;') {
+            Write-Error "Forbidden 'continue;' keyword found in NightLink.reds (Redscript has no continue)."
+            exit 1
+          }
+          if ($reds -match '2147483647ul') {
+            Write-Error "Forbidden Uint64 literal 2147483647ul found in NightLink.reds (use 2147483647u)."
+            exit 1
+          }
+          Write-Host "Redscript static guardrail checks passed."
+
+      - name: Build and test Rust relay
+        shell: pwsh
+        working-directory: relay
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Setup MSVC and run C++ net_test (Direct-IP + Relay)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile and run nightlink_net_test.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/test | Out-Null
+          cl.exe /nologo /std:c++20 /O2 /EHsc /MD /W3 `
+            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS `
+            /I"plugin/src" `
+            plugin/test/net_test.cpp plugin/src/NetCore.cpp plugin/src/VoiceEngine.cpp `
+            /Fo"build/test/" /Fe"build/nightlink_net_test.exe" `
+            /link ws2_32.lib winmm.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 1. Direct-IP test suite (14/14)
+          & build/nightlink_net_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Live Relay test suite (14/14)
+          $relay = Start-Process -FilePath "relay/target/release/nightlink_relay.exe" -PassThru -NoNewWindow
+          Start-Sleep -Seconds 1
+          try {
+            & build/nightlink_net_test.exe --relay 27078
+            $rc = $LASTEXITCODE
+          } finally {
+            Stop-Process -Id $relay.Id -Force -ErrorAction SilentlyContinue
+          }
+          exit $rc

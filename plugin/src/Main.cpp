@@ -151,6 +151,21 @@ void NightLink_Status(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*
     ReturnString(aOut, g_net.GetStatus());
 }
 
+void NightLink_NetStats(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void* aOut,
+                        const RED4ext::rtti::IType*) {
+    aFrame->code++;
+    ReturnString(aOut, g_net.GetNetStats());
+}
+
+void NightLink_SetPassword(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void* aOut,
+                           const RED4ext::rtti::IType*) {
+    RED4ext::CString password;
+    RED4ext::GetParameter(aFrame, &password);
+    aFrame->code++;
+    g_net.SetRoomPassword(ToStdString(password));
+    ReturnBool(aOut, true);
+}
+
 void NightLink_VoiceEnable(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void* aOut,
                            const RED4ext::rtti::IType*) {
     bool enabled = false;
@@ -280,6 +295,16 @@ RED4EXT_C_EXPORT void RED4EXT_CALL PostRegisterTypes() {
         rtti->RegisterFunction(f);
     }
     {
+        auto f = RED4ext::CGlobalFunction::Create("NightLink_NetStats", "NightLink_NetStats", &NightLink_NetStats);
+        f->flags = flags; f->SetReturnType("String");
+        rtti->RegisterFunction(f);
+    }
+    {
+        auto f = RED4ext::CGlobalFunction::Create("NightLink_SetPassword", "NightLink_SetPassword", &NightLink_SetPassword);
+        f->flags = flags; f->AddParam("String", "password"); f->SetReturnType("Bool");
+        rtti->RegisterFunction(f);
+    }
+    {
         auto f = RED4ext::CGlobalFunction::Create("NightLink_VoiceEnable", "NightLink_VoiceEnable", &NightLink_VoiceEnable);
         f->flags = flags; f->AddParam("Bool", "enabled"); f->SetReturnType("Bool");
         rtti->RegisterFunction(f);
@@ -335,7 +360,7 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle,
 RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo* aInfo) {
     aInfo->name = L"NightLink";
     aInfo->author = L"NightLink Contributors";
-    aInfo->version = RED4EXT_V1_SEMVER(1, 1, 0);
+    aInfo->version = RED4EXT_V1_SEMVER(1, 2, 0);
     aInfo->runtime = RED4EXT_V1_RUNTIME_VERSION_LATEST;
     aInfo->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }

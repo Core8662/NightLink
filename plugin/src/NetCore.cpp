@@ -23,6 +23,9 @@ constexpr size_t kHeaderSize = 10; // 4 magic + 1 type + 1 peerId + 4 seq
 constexpr auto kRetryInterval = std::chrono::milliseconds(150);
 constexpr uint32_t kMaxRetries = 10;
 constexpr auto kPingInterval = std::chrono::seconds(2);
+constexpr auto kReconnectThreshold = std::chrono::seconds(5);
+constexpr auto kReconnectRetryInterval = std::chrono::milliseconds(1500);
+constexpr uint32_t kMaxReconnectAttempts = 3;
 constexpr auto kPeerTimeout = std::chrono::seconds(10);
 constexpr auto kHelloInterval = std::chrono::milliseconds(400);
 constexpr auto kRelayRegInterval = std::chrono::seconds(3);
@@ -306,6 +309,21 @@ uint32_t NetCore::GenerateToken() {
     return tok == 0 ? 1u : tok;
 }
 
+uint64_t NetCore::HashPassword(const std::string& password) {
+    if (password.empty()) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : password) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h == 0ULL ? 1ULL : h;
+}
+
+void NetCore::SetRoomPassword(const std::string& password) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_roomPassHash = HashPassword(password);
+}
+
 std::string NetCore::SanitizeField(const std::string& s, size_t maxLen) {
     std::string out;
     out.reserve(std::min(s.size(), maxLen));
@@ -526,12 +544,20 @@ void NetCore::SendRaw(const std::vector<uint8_t>& pkt, const Endpoint& to) {
     addr.sin_addr.s_addr = to.addr;
     addr.sin_port = to.port;
 
-    std::lock_guard<std::mutex> lock(m_sockMutex);
-    SOCKET s = static_cast<SOCKET>(m_socket);
-    if (s == INVALID_SOCKET) return;
-    sendto(s, reinterpret_cast<const char*>(pkt.data()),
-           static_cast<int>(pkt.size()), 0,
-           reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    int sent = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_sockMutex);
+        SOCKET s = static_cast<SOCKET>(m_socket);
+        if (s == INVALID_SOCKET) return;
+        sent = sendto(s, reinterpret_cast<const char*>(pkt.data()),
+                      static_cast<int>(pkt.size()), 0,
+                      reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    }
+    if (sent > 0) {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_txBytesWindow += static_cast<uint64_t>(sent);
+        m_txPackets++;
+    }
 }
 
 void NetCore::SendAck(uint32_t seq, uint8_t peerId, const Endpoint& to) {
@@ -542,16 +568,19 @@ void NetCore::SendAck(uint32_t seq, uint8_t peerId, const Endpoint& to) {
 void NetCore::SendRelayReg(uint8_t roleByte) {
     Endpoint relayEp;
     std::string room;
+    uint64_t passHash = 0;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         relayEp = m_relayEp;
         room = m_roomCode;
+        passHash = m_roomPassHash;
     }
     if (room.empty()) return;
     std::vector<uint8_t> pl;
     pl.push_back(roleByte);
     pl.push_back(static_cast<uint8_t>(room.size()));
     WriteBytes(pl, room.data(), room.size());
+    WriteU64(pl, passHash);
     auto pkt = BuildPacket(PacketType::RelayReg, 0, m_localId.load(), pl.data(), pl.size());
     SendRaw(pkt, relayEp);
 }
@@ -563,6 +592,7 @@ void NetCore::QueueReliable(const Endpoint& to, uint8_t targetPeerId, PacketType
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         seq = m_nextReliableSeq++;
+        m_reliableSent++;
         pkt = BuildPacket(type, seq, senderId, payload.data(), payload.size());
         PendingReliable pr;
         pr.seq = seq;
@@ -686,7 +716,22 @@ std::string NetCore::StartHostInternal(uint16_t port, bool useRelay, const std::
         m_nextStateSeq = 1;
         m_nextReliableSeq = 1;
         m_nextPeerId = 1;
+        m_authRejected = false;
+        m_reconnecting = false;
+        m_reconnectAttempts = 0;
+        m_lastReconnectSent = std::chrono::steady_clock::time_point{};
         m_lastRelayRegSent = std::chrono::steady_clock::time_point{};
+        m_statsWindowStart = std::chrono::steady_clock::now();
+        m_txBytesWindow = 0;
+        m_rxBytesWindow = 0;
+        m_txKbps = 0.0f;
+        m_rxKbps = 0.0f;
+        m_txPackets = 0;
+        m_rxPackets = 0;
+        m_reliableSent = 0;
+        m_reliableRetried = 0;
+        m_lastRttMs = 0;
+        m_jitterMs = 0.0f;
         m_peers.clear();
         m_epToPeer.clear();
         m_tokenToPeer.clear();
@@ -771,10 +816,25 @@ std::string NetCore::StartClientInternal(const std::string& ip, uint16_t port, b
         m_lastError.clear();
         m_nextStateSeq = 1;
         m_nextReliableSeq = 1;
+        m_authRejected = false;
+        m_reconnecting = false;
+        m_reconnectAttempts = 0;
+        m_lastReconnectSent = std::chrono::steady_clock::time_point{};
         m_lastHelloSent = std::chrono::steady_clock::time_point{};
         m_lastRelayRegSent = std::chrono::steady_clock::time_point{};
         m_lastHostRecv = std::chrono::steady_clock::now();
         m_lastPingSent = std::chrono::steady_clock::now();
+        m_statsWindowStart = std::chrono::steady_clock::now();
+        m_txBytesWindow = 0;
+        m_rxBytesWindow = 0;
+        m_txKbps = 0.0f;
+        m_rxKbps = 0.0f;
+        m_txPackets = 0;
+        m_rxPackets = 0;
+        m_reliableSent = 0;
+        m_reliableRetried = 0;
+        m_lastRttMs = 0;
+        m_jitterMs = 0.0f;
         m_peers.clear();
         m_epToPeer.clear();
         m_tokenToPeer.clear();
@@ -1037,6 +1097,33 @@ std::string NetCore::GetStatus() const {
     return oss.str();
 }
 
+std::string NetCore::GetNetStats() const {
+    float lossPct = 0.0f;
+    float txKbps = 0.0f;
+    float rxKbps = 0.0f;
+    float jitterMs = 0.0f;
+    uint64_t txPkts = 0;
+    uint64_t rxPkts = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        uint64_t totalRel = m_reliableSent + m_reliableRetried;
+        if (totalRel > 0) {
+            lossPct = std::min(100.0f, 100.0f * static_cast<float>(m_reliableRetried) / static_cast<float>(totalRel));
+        }
+        txKbps = m_txKbps;
+        rxKbps = m_rxKbps;
+        jitterMs = m_jitterMs;
+        txPkts = m_txPackets;
+        rxPkts = m_rxPackets;
+    }
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%.1f|%.1f|%.1f|%.1f|%llu|%llu",
+                  lossPct, txKbps, rxKbps, jitterMs,
+                  static_cast<unsigned long long>(txPkts),
+                  static_cast<unsigned long long>(rxPkts));
+    return std::string(buf);
+}
+
 void NetCore::WorkerLoop() {
     while (m_running.load()) {
         ProcessIncoming();
@@ -1059,6 +1146,11 @@ void NetCore::ProcessIncoming() {
                                 reinterpret_cast<sockaddr*>(&fromAddr), &fromLen);
         }
         if (received <= 0) break;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            m_rxBytesWindow += static_cast<uint64_t>(received);
+            m_rxPackets++;
+        }
         Endpoint ep{fromAddr.sin_addr.s_addr, fromAddr.sin_port};
         HandlePacket(buf, static_cast<size_t>(received), ep);
     }
@@ -1113,9 +1205,11 @@ void NetCore::HandleHostPacket(PacketType type, uint32_t seq, uint8_t headerPeer
         std::string name = SanitizeField(
             std::string(reinterpret_cast<const char*>(payload + 7), nlen), kMaxNameLen);
         if (name.empty()) name = "Choom";
+        uint64_t clientPassHash = (payloadLen >= 7 + nlen + 8) ? ReadU64(payload + 7 + nlen) : 0ULL;
 
         uint8_t assignedId = 0;
         bool isNew = false;
+        bool badPass = false;
         std::string hostName;
         std::vector<std::pair<uint8_t, std::string>> existing;
         std::vector<std::pair<uint8_t, Endpoint>> otherEps;
@@ -1123,44 +1217,57 @@ void NetCore::HandleHostPacket(PacketType type, uint32_t seq, uint8_t headerPeer
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             hostName = m_localName;
-            auto itTok = m_tokenToPeer.find(token);
-            auto itEp = m_epToPeer.find(from.Key());
-            if (itTok != m_tokenToPeer.end()) {
-                assignedId = itTok->second;
-                m_peers[assignedId].lastRecv = now;
-            } else if (!relay && itEp != m_epToPeer.end()) {
-                assignedId = itEp->second;
-                m_peers[assignedId].lastRecv = now;
+            if (m_roomPassHash != 0ULL && clientPassHash != m_roomPassHash) {
+                badPass = true;
             } else {
-                if (m_peers.size() >= kMaxPeers - 1) return;
-                for (uint8_t cand = 1; cand < kMaxPeers; ++cand) {
-                    if (m_peers.find(cand) == m_peers.end()) {
-                        assignedId = cand;
-                        break;
+                auto itTok = m_tokenToPeer.find(token);
+                auto itEp = m_epToPeer.find(from.Key());
+                if (itTok != m_tokenToPeer.end()) {
+                    assignedId = itTok->second;
+                    m_peers[assignedId].lastRecv = now;
+                } else if (!relay && itEp != m_epToPeer.end()) {
+                    assignedId = itEp->second;
+                    m_peers[assignedId].lastRecv = now;
+                } else {
+                    if (m_peers.size() >= kMaxPeers - 1) return;
+                    for (uint8_t cand = 1; cand < kMaxPeers; ++cand) {
+                        if (m_peers.find(cand) == m_peers.end()) {
+                            assignedId = cand;
+                            break;
+                        }
+                    }
+                    if (assignedId == 0) return;
+
+                    PeerInfo info;
+                    info.id = assignedId;
+                    info.token = token;
+                    info.name = name;
+                    info.ep = from;
+                    info.lastRecv = now;
+                    info.lastPingSent = now;
+                    m_peers[assignedId] = info;
+                    m_tokenToPeer[token] = assignedId;
+                    if (!relay) m_epToPeer[from.Key()] = assignedId;
+                    m_peerCount.store(static_cast<uint32_t>(m_peers.size()));
+                    isNew = true;
+                }
+
+                for (const auto& [id, pinfo] : m_peers) {
+                    if (id != assignedId) {
+                        existing.emplace_back(id, pinfo.name);
+                        otherEps.emplace_back(id, pinfo.ep);
                     }
                 }
-                if (assignedId == 0) return;
-
-                PeerInfo info;
-                info.id = assignedId;
-                info.token = token;
-                info.name = name;
-                info.ep = from;
-                info.lastRecv = now;
-                info.lastPingSent = now;
-                m_peers[assignedId] = info;
-                m_tokenToPeer[token] = assignedId;
-                if (!relay) m_epToPeer[from.Key()] = assignedId;
-                m_peerCount.store(static_cast<uint32_t>(m_peers.size()));
-                isNew = true;
             }
+        }
 
-            for (const auto& [id, pinfo] : m_peers) {
-                if (id != assignedId) {
-                    existing.emplace_back(id, pinfo.name);
-                    otherEps.emplace_back(id, pinfo.ep);
-                }
-            }
+        if (badPass) {
+            const char* reason = "bad_password";
+            auto rej = BuildPacket(PacketType::Leave, 0, 0,
+                                   reinterpret_cast<const uint8_t*>(reason),
+                                   std::strlen(reason));
+            SendRaw(rej, from);
+            return;
         }
 
         // Welcome carries clientToken so only the matching client accepts it in relay mode
@@ -1248,6 +1355,11 @@ void NetCore::HandleHostPacket(PacketType type, uint32_t seq, uint8_t headerPeer
             std::lock_guard<std::mutex> lock(m_stateMutex);
             auto it = m_peers.find(senderId);
             if (it != m_peers.end()) it->second.pingMs = rttMs;
+            if (m_lastRttMs > 0) {
+                float diff = std::fabs(static_cast<float>(rttMs) - static_cast<float>(m_lastRttMs));
+                m_jitterMs += (diff - m_jitterMs) * 0.125f;
+            }
+            m_lastRttMs = rttMs;
         }
         return;
     }
@@ -1356,6 +1468,11 @@ void NetCore::HandleClientPacket(PacketType type, uint32_t seq, uint8_t /*peerId
         std::lock_guard<std::mutex> lock(m_stateMutex);
         if (from.addr != m_hostEp.addr || from.port != m_hostEp.port) return;
         m_lastHostRecv = now;
+        if (type != PacketType::Leave && m_reconnecting) {
+            m_reconnecting = false;
+            m_reconnectAttempts = 0;
+            m_lastError.clear();
+        }
     }
 
     if (type == PacketType::Welcome) {
@@ -1389,6 +1506,22 @@ void NetCore::HandleClientPacket(PacketType type, uint32_t seq, uint8_t /*peerId
     }
 
     if (type == PacketType::Leave) {
+        std::string reason;
+        if (payloadLen > 0) {
+            reason.assign(reinterpret_cast<const char*>(payload), std::min<size_t>(payloadLen, 32));
+        }
+        if (reason == "bad_password") {
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                m_authRejected = true;
+                m_reconnecting = false;
+                m_lastError = "wrong room password";
+            }
+            m_connected.store(false);
+            m_peerCount.store(0);
+            EnqueueInbound("L|0|bad_password");
+            return;
+        }
         EnqueueInbound("L|0|host_closed");
         m_connected.store(false);
         m_peerCount.store(0);
@@ -1407,7 +1540,14 @@ void NetCore::HandleClientPacket(PacketType type, uint32_t seq, uint8_t /*peerId
         uint64_t sentUs = ReadU64(payload);
         uint64_t nowUs = NowMicros();
         if (nowUs >= sentUs) {
-            m_pingMs.store(static_cast<uint32_t>((nowUs - sentUs) / 1000));
+            uint32_t rttMs = static_cast<uint32_t>((nowUs - sentUs) / 1000);
+            m_pingMs.store(rttMs);
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_lastRttMs > 0) {
+                float diff = std::fabs(static_cast<float>(rttMs) - static_cast<float>(m_lastRttMs));
+                m_jitterMs += (diff - m_jitterMs) * 0.125f;
+            }
+            m_lastRttMs = rttMs;
         }
         return;
     }
@@ -1533,12 +1673,26 @@ void NetCore::MaintainReliableAndPings() {
     Role r = m_role.load();
     bool relay = m_useRelay.load();
 
+    // Roll 1-second bandwidth telemetry window
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_statsWindowStart).count();
+        if (elapsedMs >= 1000) {
+            float sec = static_cast<float>(elapsedMs) / 1000.0f;
+            m_txKbps = (static_cast<float>(m_txBytesWindow) * 8.0f) / (sec * 1000.0f);
+            m_rxKbps = (static_cast<float>(m_rxBytesWindow) * 8.0f) / (sec * 1000.0f);
+            m_txBytesWindow = 0;
+            m_rxBytesWindow = 0;
+            m_statsWindowStart = now;
+        }
+    }
+
     // Relay keepalive registration
     if (relay) {
         bool sendReg = false;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            if (now - m_lastRelayRegSent >= kRelayRegInterval) {
+            if (!m_authRejected && now - m_lastRelayRegSent >= kRelayRegInterval) {
                 m_lastRelayRegSent = now;
                 sendReg = true;
             }
@@ -1559,6 +1713,7 @@ void NetCore::MaintainReliableAndPings() {
                 }
                 it->lastSend = now;
                 it->retries++;
+                m_reliableRetried++;
                 toResendPkt.push_back(it->packet);
                 toResendEp.push_back(it->target);
             }
@@ -1575,13 +1730,15 @@ void NetCore::MaintainReliableAndPings() {
             Endpoint hostEp;
             std::string name;
             uint32_t token = 0;
+            uint64_t passHash = 0;
             {
                 std::lock_guard<std::mutex> lock(m_stateMutex);
-                if (now - m_lastHelloSent >= kHelloInterval) {
+                if (!m_authRejected && now - m_lastHelloSent >= kHelloInterval) {
                     m_lastHelloSent = now;
                     hostEp = m_hostEp;
                     name = m_localName;
                     token = m_clientToken;
+                    passHash = m_roomPassHash;
                     sendHello = true;
                 }
             }
@@ -1591,17 +1748,42 @@ void NetCore::MaintainReliableAndPings() {
                 WriteU32(pl, token);
                 pl.push_back(static_cast<uint8_t>(name.size()));
                 WriteBytes(pl, name.data(), name.size());
+                WriteU64(pl, passHash);
                 auto pkt = BuildPacket(PacketType::Hello, 0, 0, pl.data(), pl.size());
                 SendRaw(pkt, hostEp);
             }
         } else {
             bool sendPing = false;
+            bool sendReconnect = false;
             bool timedOut = false;
             Endpoint hostEp;
+            std::string name;
+            uint32_t token = 0;
+            uint64_t passHash = 0;
             {
                 std::lock_guard<std::mutex> lock(m_stateMutex);
-                if (now - m_lastHostRecv >= kPeerTimeout) {
+                auto sinceRecv = now - m_lastHostRecv;
+                if (sinceRecv >= kPeerTimeout && m_reconnectAttempts >= kMaxReconnectAttempts) {
                     timedOut = true;
+                    m_reconnecting = false;
+                } else if (sinceRecv >= kReconnectThreshold) {
+                    if (!m_reconnecting) {
+                        m_reconnecting = true;
+                        m_reconnectAttempts = 0;
+                        m_lastReconnectSent = std::chrono::steady_clock::time_point{};
+                    }
+                    if (m_reconnectAttempts < kMaxReconnectAttempts &&
+                        now - m_lastReconnectSent >= kReconnectRetryInterval) {
+                        m_reconnectAttempts++;
+                        m_lastReconnectSent = now;
+                        m_lastError = "reconnecting (" + std::to_string(m_reconnectAttempts) + "/" +
+                                      std::to_string(kMaxReconnectAttempts) + ")...";
+                        hostEp = m_hostEp;
+                        name = m_localName;
+                        token = m_clientToken;
+                        passHash = m_roomPassHash;
+                        sendReconnect = true;
+                    }
                 } else if (now - m_lastPingSent >= kPingInterval) {
                     m_lastPingSent = now;
                     hostEp = m_hostEp;
@@ -1617,6 +1799,16 @@ void NetCore::MaintainReliableAndPings() {
                 m_peerCount.store(0);
                 SetError("connection timed out");
                 EnqueueInbound("L|0|timeout");
+            } else if (sendReconnect) {
+                if (relay) SendRelayReg(2);
+                std::vector<uint8_t> pl;
+                WriteU16(pl, kProtocolVersion);
+                WriteU32(pl, token);
+                pl.push_back(static_cast<uint8_t>(name.size()));
+                WriteBytes(pl, name.data(), name.size());
+                WriteU64(pl, passHash);
+                auto pkt = BuildPacket(PacketType::Hello, 0, 0, pl.data(), pl.size());
+                SendRaw(pkt, hostEp);
             } else if (sendPing) {
                 std::vector<uint8_t> pl;
                 WriteU64(pl, NowMicros());

@@ -1,4 +1,4 @@
-# NightLink Full Co-op Roadmap (`v0.1` → `v1.0`)
+# NightLink Full Co-op Roadmap (`v0.1` → `v1.2.0`)
 
 NightLink is an open-source, MIT-licensed, **zero-Steam / zero-Epic / zero-telemetry** multiplayer co-op mod for **Cyberpunk 2077 Patch 2.51+**, built around a patch-resilient RED4ext RTTI native plugin (`NightLink.dll`), lightweight Lua/Redscript scripts, and an optional standalone Rust UDP relay (`nightlink_relay.exe`).
 
@@ -27,20 +27,28 @@ NightLink is an open-source, MIT-licensed, **zero-Steam / zero-Epic / zero-telem
 - [x] **Dialogue Choice Voting:** In-overlay quick party vote (`vote_start` / `vote_cast`) with live tallies.
 - [x] **Zero-Steam UDP Relay Mode (`PKT_RELAY_REG`):** Room-code matchmaking through any self-hosted or friend-hosted relay with zero Steam/Epic dependency.
 - [x] **Standalone Rust Relay Server (`nightlink_relay.exe`):** Zero-dependency `std::net::UdpSocket` forwarder in `relay/`.
-- [x] **Live Script Frame-Time Profiling:** Rolling `ms/frame` counter in the NightLink overlay so players can measure real-world performance.
+- [x] **Live Script Frame-Time Profiling:** Rolling `ms/frame` counter in the NightLink overlay.
 - [x] **6/6 Direct-IP + 6/6 Live Relay End-to-End Integration Tests.**
 
-## Milestone 4 — Live 2.51 Tuning & Immersive Co-op (`v0.4.0` — Code Complete, Ready for Live Test)
+## Milestone 4 — Live 2.51 Tuning & Immersive Co-op (`v0.4.0` — Done)
 - [x] **Vehicle Passenger Seating:** One-click `Ride` passenger seat follow offset (`vehicles.lua`).
 - [x] **Authoritative NPC Damage Routing:** Guest shots on mirrored `nightlink_npc` entities route via `npc_hit` to the Host (`NightLinkBridge.ApplyNpcDamageByHash`).
 - [x] **Native Spatial UDP Voice:** Pure Windows `winmm.lib` 8 kHz G.711 mu-law voice (`VoiceEngine.cpp`, `PKT_VOICE`, 3 m → 45 m linear rolloff, PTT toggle, volume slider).
 - [x] **Persistent Settings:** Auto-saved `nightlink_config.json` (`config.lua`).
-- [ ] **First Live 2-PC Session on Patch 2.51:** Collect `redscript_r6.log`, `red4ext.log`, and `cyber_engine_tweaks.log` and tune any in-game 2.51 quirks (plus optional custom `.archive` face-morph puppet rig).
 
-## Milestone 5 — Full Story Campaign Co-op & Release (`v1.0.0` — Code Complete)
+## Milestone 5 — Full Story Campaign Co-op & Release (`v1.0.0` – `v1.1.0` — Done)
 - [x] **Cutscene Skip Voting & Braindance Timeline Sync:** `scenes.lua` (`skip_vote`, `bd` timeline state).
 - [x] **Shared Police Heat & Device Sync:** `world.lua` (`PreventionSystem` heat sync + `device` events).
 - [x] **Co-op Session Snapshot:** One-click non-destructive `nightlink_snapshot.txt` export (`savefold.lua`).
-- [x] **Tabbed v1.0.0 UI:** Compact `Connect` / `Party` / `World` / `Voice` / `Chat` tabs with live `ms/frame` profiling.
-- [x] **Automated Release Packager:** `scripts/package_release.ps1` → `dist/NightLink-v1.0.0-CP2077-2.51.zip`.
-- [x] **8/8 Direct-IP + 8/8 Live Relay Automated Tests** (including `PKT_VOICE` mu-law fidelity).
+- [x] **Tabbed UI & Stylized `// NIGHTLINK` Lobby HUD:** Compact `Connect` / `Party` / `World` / `Voice` / `Chat` / `Debug` tabs.
+- [x] **Non-Story Combat Puppets, Async Weapon Equip, Sandevistan/Optical Camo & PvP Quickhacks (`v1.1.0`).**
+- [x] **10/10 Direct-IP + 10/10 Live Relay Automated Tests.**
+
+## Milestone 6 — PvP Polish, World Devices, Telemetry & CI (`v1.2.0` — Code Complete)
+- [x] **Workstream 1 — Destructible Props, Lifts & Hackable Devices:** Redscript `0.5.32`-safe `ExplosiveDevice.Explode`, `GameObject.OnHit` (gated by `PhysicalDestructionComponent`), `ScriptableDeviceComponentPS.SetDeviceState`, `!IsLiftDoor()` loop suppression, and persistent `World` tab toggles.
+- [x] **Workstream 2 — 2-Player PvP, 60 Hz Aim Tracking & Automatic Quickhack Scanner Hook:** `LookAtAddEvent` (`RightHand` + `Eyes`), `OnStatusEffectApplied` scanner upload capture, headshot detection (`1.6x`), hitmarker + floating damage, kill/downed feed, and toggleable PvP Scoreboard.
+- [x] **Workstream 3 — 3D Overhead Nameplates, Directional Strafing, Seating & Presets:** 3D-to-2D nameplates (60 m), local-space strafing (`animMotionTableAction` 3/6/8/9), driver seating & clean exit wrapper reset, and 5 selectable non-story combat NPC presets.
+- [x] **Workstream 4 — Vehicle & NPC Sync Polish:** Headlights/horn/destroyed sync (`flags` bits 1/2/3), quaternion slerp + velocity extrapolation, clean passenger unmount beside door, and AI-neutralized walking NPC mirrors with Debug status readout.
+- [x] **Workstream 5 — Protocol v5 Hardening:** Optional Room Password/PIN (Direct IP & Relay), live `NightLink_NetStats()` telemetry (loss %, TX/RX kbps, jitter ms), >5s auto-reconnect (3 retries), and expanded **14/14** Direct-IP + Live Relay + 3 Rust Relay tests.
+- [x] **Workstream 6 — Launcher Diagnostics & CI:** SHA-256 **Verify Install**, conflicting mod check (`ChoomLink`/`CoopNet`), `nightlink_version.txt` marker, **Clean Cache**, download progress %, and Windows GitHub Actions CI (`.github/workflows/ci.yml`).
+- [ ] **Live 2-PC Patch 2.51 Validation:** Run full 2-PC test pass on Patch 2.51 and capture `redscript_r6.log` / `cyber_engine_tweaks.log`.

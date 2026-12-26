@@ -1,4 +1,4 @@
-// NightLink v1.0.0 - Zero-Steam Direct-IP, Relay & Spatial Voice Co-op (Cyberpunk 2077 2.51).
+// NightLink v1.2.0 - Zero-Steam Direct-IP, Relay & Spatial Voice Co-op (Cyberpunk 2077 2.51).
 // Native functions are implemented in red4ext/plugins/NightLink/NightLink.dll using
 // RED4ext RTTI global functions (no hardcoded game offsets).
 
@@ -37,6 +37,8 @@ public static native func NightLink_SendNpcBatch(batch: String) -> Bool
 public static native func NightLink_SendEvent(kind: String, payload: String) -> Bool
 public static native func NightLink_Poll() -> String
 public static native func NightLink_Status() -> String
+public static native func NightLink_NetStats() -> String
+public static native func NightLink_SetPassword(password: String) -> Bool
 public static native func NightLink_VoiceEnable(enabled: Bool) -> Bool
 public static native func NightLink_VoiceSetPTT(active: Bool) -> Bool
 public static native func NightLink_VoiceSetVolume(vol: Float) -> Bool
@@ -67,17 +69,118 @@ public class NightLinkDoorQueue extends ScriptableSystem {
   }
 }
 
+public class NightLinkDeviceQueue extends ScriptableSystem {
+  private let pending: array<String>;
+  public let suppressSync: Bool;
+
+  public static func Get(game: GameInstance) -> ref<NightLinkDeviceQueue> {
+    return GameInstance.GetScriptableSystemsContainer(game).Get(n"NightLinkDeviceQueue") as NightLinkDeviceQueue;
+  }
+
+  public final func Push(ev: String) -> Void {
+    if this.suppressSync {
+      return;
+    };
+    if ArraySize(this.pending) >= 32 {
+      ArrayErase(this.pending, 0);
+    };
+    ArrayPush(this.pending, ev);
+  }
+
+  public final func Pop() -> String {
+    if ArraySize(this.pending) == 0 {
+      return "";
+    };
+    let first: String = this.pending[0];
+    ArrayErase(this.pending, 0);
+    return first;
+  }
+}
+
+public class NightLinkQuickhackQueue extends ScriptableSystem {
+  private let pending: array<String>;
+
+  public static func Get(game: GameInstance) -> ref<NightLinkQuickhackQueue> {
+    return GameInstance.GetScriptableSystemsContainer(game).Get(n"NightLinkQuickhackQueue") as NightLinkQuickhackQueue;
+  }
+
+  public final func Push(ev: String) -> Void {
+    if ArraySize(this.pending) >= 24 {
+      ArrayErase(this.pending, 0);
+    };
+    ArrayPush(this.pending, ev);
+  }
+
+  public final func Pop() -> String {
+    if ArraySize(this.pending) == 0 {
+      return "";
+    };
+    let first: String = this.pending[0];
+    ArrayErase(this.pending, 0);
+    return first;
+  }
+}
+
 @wrapMethod(DoorControllerPS)
 public final func SetIsOpened(isOpened: Bool) -> Void {
   let before: Bool = this.IsOpen();
   wrappedMethod(isOpened);
-  if NotEquals(before, this.IsOpen()) {
+  if NotEquals(before, this.IsOpen()) && !this.IsLiftDoor() {
     let q: ref<NightLinkDoorQueue> = NightLinkDoorQueue.Get(this.GetGameInstance());
     if IsDefined(q) {
       let hash: Int32 = NightLinkBridge.ShortHash(PersistentID.ExtractEntityID(this.GetID()));
       q.Push(IntToString(hash) + "|" + (this.IsOpen() ? "1" : "0"));
     };
   };
+}
+
+@wrapMethod(ScriptableDeviceComponentPS)
+protected func SetDeviceState(state: EDeviceStatus) -> Void {
+  let before: EDeviceStatus = this.GetDeviceState();
+  wrappedMethod(state);
+  if NotEquals(before, state) && !IsDefined(this as DoorControllerPS) {
+    let q: ref<NightLinkDeviceQueue> = NightLinkDeviceQueue.Get(this.GetGameInstance());
+    if IsDefined(q) && !q.suppressSync {
+      let hash: Int32 = NightLinkBridge.ShortHash(PersistentID.ExtractEntityID(this.GetID()));
+      if hash > 0 {
+        let lift: ref<LiftControllerPS> = this as LiftControllerPS;
+        if IsDefined(lift) {
+          q.Push("lift|" + IntToString(hash) + "|" + IntToString(lift.GetActiveFloor()));
+        } else {
+          q.Push("dev|" + IntToString(hash) + "|" + IntToString(EnumInt(state)));
+        };
+      };
+    };
+  };
+}
+
+@wrapMethod(ScriptedPuppet)
+protected cb func OnStatusEffectApplied(evt: ref<ApplyStatusEffectEvent>) -> Bool {
+  let ret: Bool = wrappedMethod(evt);
+  if IsDefined(evt) && IsDefined(evt.staticData) {
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+    if IsDefined(player) && this.GetEntityID() != player.GetEntityID() && evt.instigatorEntityID == player.GetEntityID() {
+      let effName: String = TDBID.ToStringDEBUG(evt.staticData.GetID());
+      let prog: String = "";
+      if StrContains(effName, "Overheat") {
+        prog = "Overheat";
+      } else if StrContains(effName, "EMPOverload") || StrContains(effName, "ShortCircuit") {
+        prog = "ShortCircuit";
+      } else if StrContains(effName, "Blind") || StrContains(effName, "RebootOptics") {
+        prog = "RebootOptics";
+      } else if StrContains(effName, "Contagion") {
+        prog = "Contagion";
+      };
+      if StrLen(prog) > 0 {
+        let q: ref<NightLinkQuickhackQueue> = NightLinkQuickhackQueue.Get(this.GetGame());
+        if IsDefined(q) {
+          let hash: Int32 = NightLinkBridge.ShortHash(this.GetEntityID());
+          q.Push(IntToString(hash) + "|" + prog);
+        };
+      };
+    };
+  };
+  return ret;
 }
 
 public class NightLinkBridge {
@@ -274,6 +377,13 @@ public class NightLinkBridge {
     let q: Quaternion = veh.GetWorldOrientation();
     let vel: Vector4 = veh.GetLinearVelocity();
     let flags: Int32 = 1;
+    let vc: ref<VehicleComponent> = veh.GetVehicleComponent();
+    if IsDefined(vc) {
+      let vcps: ref<vehicleControllerPS> = vc.GetVehicleControllerPS();
+      if IsDefined(vcps) && NotEquals(vcps.GetHeadLightMode(), vehicleELightMode.Off) {
+        flags += 2;
+      };
+    };
     if veh.IsDestroyed() {
       flags += 8;
     };
@@ -282,6 +392,25 @@ public class NightLinkBridge {
       + FloatToStringPrec(q.i, 4) + "|" + FloatToStringPrec(q.j, 4) + "|" + FloatToStringPrec(q.k, 4) + "|" + FloatToStringPrec(q.r, 4) + "|"
       + FloatToStringPrec(vel.X, 3) + "|" + FloatToStringPrec(vel.Y, 3) + "|" + FloatToStringPrec(vel.Z, 3) + "|"
       + IntToString(flags);
+  }
+
+  public static func ApplyVehicleFlags(vehEnt: ref<Entity>, flags: Int32) -> Void {
+    let veh: ref<VehicleObject> = vehEnt as VehicleObject;
+    if !IsDefined(veh) {
+      return;
+    };
+    let lightsOn: Bool = ((flags / 2) % 2) == 1;
+    let destroyed: Bool = ((flags / 8) % 2) == 1;
+    let vc: ref<VehicleComponent> = veh.GetVehicleComponent();
+    if IsDefined(vc) {
+      let ctrl: ref<vehicleController> = vc.GetVehicleController();
+      if IsDefined(ctrl) {
+        ctrl.ToggleLights(lightsOn);
+      };
+      if destroyed && !veh.IsDestroyed() {
+        vc.ExplodeVehicle(NightLinkBridge.Player());
+      };
+    };
   }
 
   // Scans up to maxCount hostile / boss NPCs within maxDist meters and packs them as:
@@ -358,7 +487,7 @@ public class NightLinkBridge {
     let cur: Float = pools.GetStatPoolValue(id, gamedataStatPoolType.Health, true);
     let diff: Float = targetPct - cur;
     if AbsF(diff) >= 1.0 {
-      pools.RequestChangingStatPoolValue(id, gamedataStatPoolType.Health, diff, null, false, false);
+      pools.RequestChangingStatPoolValue(id, gamedataStatPoolType.Health, diff, null, false, true);
     };
   }
 
@@ -400,7 +529,7 @@ public class NightLinkBridge {
         if IsDefined(npc) {
           let h: Int32 = NightLinkBridge.ShortHash(npc.GetEntityID());
           if h == netHash {
-            pools.RequestChangingStatPoolValue(Cast<StatsObjectID>(npc.GetEntityID()), gamedataStatPoolType.Health, -dmgPct, player, false, false);
+            pools.RequestChangingStatPoolValue(Cast<StatsObjectID>(npc.GetEntityID()), gamedataStatPoolType.Health, -dmgPct, player, false, true);
             return true;
           };
         };
@@ -637,6 +766,62 @@ public class NightLinkBridge {
     return true;
   }
 
+  public static func UnmountVehiclePassenger() -> Bool {
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+    if !IsDefined(player) { return false; };
+    let game: GameInstance = player.GetGame();
+    let info: MountingInfo;
+    info.childId = player.GetEntityID();
+    let req: ref<UnmountingRequest> = new UnmountingRequest();
+    req.lowLevelMountingInfo = info;
+    let data: ref<MountEventData> = new MountEventData();
+    data.isInstant = true;
+    req.mountData = data;
+    GameInstance.GetMountingFacility(game).Unmount(req);
+    return true;
+  }
+
+  public static func PopDeviceEvent() -> String {
+    let q: ref<NightLinkDeviceQueue> = NightLinkDeviceQueue.Get(GetGameInstance());
+    return IsDefined(q) ? q.Pop() : "";
+  }
+
+  public static func ApplyDeviceState(devHash: Int32, stateInt: Int32) -> Bool {
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+    if !IsDefined(player) || devHash == 0 { return false; };
+    let game: GameInstance = player.GetGame();
+    let ts: ref<TargetingSystem> = GameInstance.GetTargetingSystem(game);
+    if !IsDefined(ts) { return false; };
+    let query: TargetSearchQuery;
+    query.searchFilter = TSF_All(TSFMV.Obj_Device);
+    query.maxDistance = 60.0;
+    query.filterObjectByDistance = true;
+    let parts: array<TS_TargetPartInfo>;
+    ts.GetTargetParts(player, query, parts);
+    let q: ref<NightLinkDeviceQueue> = NightLinkDeviceQueue.Get(game);
+    for part in parts {
+      let comp: wref<IComponent> = TS_TargetPartInfo.GetComponent(part);
+      if IsDefined(comp) {
+        let dev: wref<Device> = comp.GetEntity() as Device;
+        if IsDefined(dev) && NightLinkBridge.ShortHash(dev.GetEntityID()) == devHash {
+          let ps: ref<ScriptableDeviceComponentPS> = dev.GetDevicePS() as ScriptableDeviceComponentPS;
+          if IsDefined(ps) {
+            if IsDefined(q) { q.suppressSync = true; };
+            ps.SetDeviceState(IntEnum<EDeviceStatus>(stateInt));
+            if IsDefined(q) { q.suppressSync = false; };
+            return true;
+          };
+        };
+      };
+    };
+    return false;
+  }
+
+  public static func PopQuickhackEvent() -> String {
+    let q: ref<NightLinkQuickhackQueue> = NightLinkQuickhackQueue.Get(GetGameInstance());
+    return IsDefined(q) ? q.Pop() : "";
+  }
+
   public static func RestoreSnapshotEddies(targetEddies: Int32) -> Bool {
     let player: ref<PlayerPuppet> = NightLinkBridge.Player();
     if !IsDefined(player) || targetEddies < 0 { return false; };
@@ -693,7 +878,7 @@ public class NightLinkPropBridge {
   // Fallback spatial match within 2.5m when EntityID hash differs across saves/sectors
   public static func TriggerNearestProp(kind: Int32, x: Float, y: Float, z: Float, level: Uint32) -> Bool {
     let gi: GameInstance = GetGameInstance();
-    let player: ref<PlayerPuppet> = GetPlayer(gi);
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
     if !IsDefined(player) { return false; };
 
     let targetPos: Vector4 = new Vector4(x, y, z, 1.0);
@@ -737,7 +922,6 @@ public class NightLinkPropBridge {
     } else {
       let evt: ref<PhysicalDestructionEvent> = new PhysicalDestructionEvent();
       evt.levelOfDestruction = Cast<Uint8>(level);
-      evt.force = 100.0;
       bestObj.QueueEvent(evt);
     };
     NightLinkPropBridge.SetSuppress(false);
@@ -746,26 +930,27 @@ public class NightLinkPropBridge {
 }
 
 @wrapMethod(ExplosiveDevice)
-protected func Explode(attackIndex: Int32) -> Void {
+protected func StartExplosionPipeline(instigator: ref<GameObject>, opt additionalDelays: Float) -> Void {
   let q: ref<NightLinkPropQueue> = NightLinkPropQueue.Get(this.GetGame());
   if IsDefined(q) && !q.suppressSync {
     let pos: Vector4 = this.GetWorldPosition();
     let hash: Uint32 = EntityID.GetHash(this.GetEntityID());
     q.Push("1|" + ToString(hash) + "|" + FloatToStringPrec(pos.X, 2) + "|" + FloatToStringPrec(pos.Y, 2) + "|" + FloatToStringPrec(pos.Z, 2) + "|0");
   };
-  wrappedMethod(attackIndex);
+  wrappedMethod(instigator, additionalDelays);
 }
 
 @wrapMethod(GameObject)
-protected cb func OnPhysicalDestructionEvent(evt: ref<PhysicalDestructionEvent>) -> Bool {
+protected cb func OnHit(evt: ref<gameHitEvent>) -> Bool {
+  let ret: Bool = wrappedMethod(evt);
   let q: ref<NightLinkPropQueue> = NightLinkPropQueue.Get(this.GetGame());
   if IsDefined(q) && !q.suppressSync && IsDefined(evt) {
     let pdc: ref<PhysicalDestructionComponent> = this.FindComponentByName(n"destruction") as PhysicalDestructionComponent;
-    if IsDefined(pdc) {
+    if IsDefined(pdc) && !IsDefined(this as ExplosiveDevice) {
       let pos: Vector4 = this.GetWorldPosition();
       let hash: Uint32 = EntityID.GetHash(this.GetEntityID());
-      q.Push("2|" + ToString(hash) + "|" + FloatToStringPrec(pos.X, 2) + "|" + FloatToStringPrec(pos.Y, 2) + "|" + FloatToStringPrec(pos.Z, 2) + "|" + IntToString(Cast<Int32>(evt.levelOfDestruction)));
+      q.Push("2|" + ToString(hash) + "|" + FloatToStringPrec(pos.X, 2) + "|" + FloatToStringPrec(pos.Y, 2) + "|" + FloatToStringPrec(pos.Z, 2) + "|1");
     };
   };
-  return wrappedMethod(evt);
+  return ret;
 }
