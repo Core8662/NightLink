@@ -102,14 +102,14 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/WopsS/RED4ext.SDK.git plugin/vendor/RED4ext.SDK
 
-      - name: Build static libopus v1.5.2
-        shell: pwsh
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_opus.ps1
-
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Build static libopus v1.5.2
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_opus.ps1
 
       - name: Build NightLink.dll and run Direct-IP C++ tests
         shell: pwsh

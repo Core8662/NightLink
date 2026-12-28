@@ -50,14 +50,28 @@ New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
 Write-Host "[3/3] Configuring & building static libopus (Release, /MD)..."
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& $cmake -S $opusSrc -B $buildDir -G "Visual Studio 17 2022" -A x64 `
-    -DBUILD_SHARED_LIBS=OFF `
-    -DOPUS_BUILD_SHARED_LIBRARY=OFF `
-    -DOPUS_BUILD_TESTING=OFF `
-    -DOPUS_BUILD_PROGRAMS=OFF `
-    -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF `
-    -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF `
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+$hasCl = (Get-Command cl.exe -ErrorAction SilentlyContinue) -ne $null
+$hasNmake = (Get-Command nmake.exe -ErrorAction SilentlyContinue) -ne $null
+if ($hasCl -and $hasNmake) {
+    & $cmake -S $opusSrc -B $buildDir -G "NMake Makefiles" `
+        -DCMAKE_BUILD_TYPE=Release `
+        -DBUILD_SHARED_LIBS=OFF `
+        -DOPUS_BUILD_SHARED_LIBRARY=OFF `
+        -DOPUS_BUILD_TESTING=OFF `
+        -DOPUS_BUILD_PROGRAMS=OFF `
+        -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF `
+        -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF `
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+} else {
+    & $cmake -S $opusSrc -B $buildDir -A x64 `
+        -DBUILD_SHARED_LIBS=OFF `
+        -DOPUS_BUILD_SHARED_LIBRARY=OFF `
+        -DOPUS_BUILD_TESTING=OFF `
+        -DOPUS_BUILD_PROGRAMS=OFF `
+        -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF `
+        -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF `
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+}
 $cfgExit = $LASTEXITCODE
 if ($cfgExit -ne 0) { throw "CMake configure for libopus failed ($cfgExit)" }
 
