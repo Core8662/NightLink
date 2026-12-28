@@ -842,17 +842,15 @@ public class NightLinkBridge {
     return true;
   }
 
-  // M2 Hot-loop transform helpers (called directly from thin Lua loops)
+  // M2 Hot-loop transform helpers (TeleportationFacility moves DynamicEntity NPCs/vehicles reliably)
   public static func ApplyEntityTransform(ent: ref<Entity>, x: Float, y: Float, z: Float, yaw: Float) -> Bool {
-    if !IsDefined(ent) { return false; };
-    let wt: WorldTransform;
-    WorldTransform.SetPosition(wt, new Vector4(x, y, z, 1.0));
+    let obj: ref<GameObject> = ent as GameObject;
+    if !IsDefined(obj) { return false; };
     let ea: EulerAngles;
     ea.Roll = 0.0;
     ea.Pitch = 0.0;
     ea.Yaw = yaw;
-    WorldTransform.SetOrientationEuler(wt, ea);
-    ent.SetWorldTransform(wt);
+    GameInstance.GetTeleportationFacility(obj.GetGame()).Teleport(obj, new Vector4(x, y, z, 1.0), ea);
     return true;
   }
 
@@ -861,16 +859,15 @@ public class NightLinkBridge {
     x: Float, y: Float, z: Float,
     rx: Float, ry: Float, rz: Float, rw: Float
   ) -> Bool {
-    if !IsDefined(ent) { return false; };
-    let wt: WorldTransform;
-    WorldTransform.SetPosition(wt, new Vector4(x, y, z, 1.0));
+    let obj: ref<GameObject> = ent as GameObject;
+    if !IsDefined(obj) { return false; };
     let q: Quaternion;
     q.i = rx;
     q.j = ry;
     q.k = rz;
     q.r = rw;
-    WorldTransform.SetOrientation(wt, q);
-    ent.SetWorldTransform(wt);
+    let ea: EulerAngles = Quaternion.ToEulerAngles(q);
+    GameInstance.GetTeleportationFacility(obj.GetGame()).Teleport(obj, new Vector4(x, y, z, 1.0), ea);
     return true;
   }
 

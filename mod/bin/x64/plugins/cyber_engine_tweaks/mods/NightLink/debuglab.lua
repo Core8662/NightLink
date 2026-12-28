@@ -10,9 +10,7 @@ M.cleanWorld = false
 M.statusMsg = "Ready"
 
 M.PRESETS = {
-    { label = "Arasaka Waterfront Pier", x = -1889.0, y = 1243.0, z = 13.73, yaw = 0.0 },
-    { label = "Northside Oil Fields Flat", x = -1620.0, y = 2940.0, z = 7.60, yaw = 0.0 },
-    { label = "Badlands Open Flat", x = -1718.0, y = -3470.0, z = 52.50, yaw = 0.0 },
+    { label = "Arasaka Waterfront Pier (Verified)", x = -1894.17, y = 1246.51, z = 14.0, yaw = 0.0 },
 }
 
 M.RECORDS = {
@@ -196,7 +194,7 @@ function M.tick(dt, now, puppets, npcs, vehicles)
                 cx, cy, cz = pos.x, pos.y, pos.z
             end
             if puppets then
-                local r = 5.0
+                local r = 4.5
                 for i = 0, M.STRESS_PUPPET_COUNT - 1 do
                     local pid = M.STRESS_PUPPET_FIRST + i
                     local ang = M.stressAngle + (i / M.STRESS_PUPPET_COUNT) * math.pi * 2.0
@@ -209,18 +207,21 @@ function M.tick(dt, now, puppets, npcs, vehicles)
                 end
             end
             if npcs then
-                local nr = 11.0
+                local nr = 8.0
+                local nSpeed = 0.35
                 for i = 0, M.STRESS_NPC_COUNT - 1 do
                     local nid = M.STRESS_NPC_FIRST + i
-                    local ang = -M.stressAngle * 0.55 + (i / M.STRESS_NPC_COUNT) * math.pi * 2.0
+                    local ang = -M.stressAngle * nSpeed + (i / M.STRESS_NPC_COUNT) * math.pi * 2.0
                     local nx = cx + math.cos(ang) * nr
                     local ny = cy + math.sin(ang) * nr
-                    local yaw = math.deg(ang) + 90.0
+                    local nvx = math.sin(ang) * nr * 0.75 * nSpeed
+                    local nvy = -math.cos(ang) * nr * 0.75 * nSpeed
+                    local yaw = math.atan2(-nvx, nvy) * 180.0 / math.pi
                     npcs.handleNpcLine(M.STRESS_NPC_OWNER, nid, M.STRESS_NPC_REC, nx, ny, cz, yaw, 100, 0, now)
                 end
             end
             if vehicles then
-                local vr = 18.0
+                local vr = 13.0
                 for i = 0, M.STRESS_VEH_COUNT - 1 do
                     local vpid = M.STRESS_VEH_FIRST + i
                     local ang = M.stressAngle * 0.35 + (i / M.STRESS_VEH_COUNT) * math.pi * 2.0
@@ -418,10 +419,17 @@ function M.drawTab(puppets, state, sync, appearance, world, combat, npcs, vehicl
         end
     end
     if M.savedPos then
-        if ImGui.Button("Return to Saved Spot", 220, 0) then
+        if ImGui.Button("Return to Saved Spot", 180, 0) then
             tpPlayer(M.savedPos.x, M.savedPos.y, M.savedPos.z, M.savedPos.yaw)
-            M.savedPos = nil
             M.statusMsg = "Returned to saved spot"
+        end
+        ImGui.SameLine()
+    end
+    if ImGui.Button("Save Current Spot", 150, 0) then
+        M.savedPos = nil
+        saveCurrentSpot()
+        if M.savedPos then
+            M.statusMsg = string.format("Saved (%.1f, %.1f, %.1f)", M.savedPos.x, M.savedPos.y, M.savedPos.z)
         end
     end
 
