@@ -31,7 +31,7 @@ Character.NightLinkMercM:
   abilities: []
 
 Character.NightLinkMilitechF:
-  $base: Character.militech_ranger1_ranged1_saratoga_wa
+  $base: Character.afterlife_merc_netrunner_w_hard
   reactionPreset: ReactionPresets.NoReaction
   baseAttitudeGroup: neutral
   affiliation: Factions.Unaffiliated
@@ -45,14 +45,14 @@ Character.NightLinkMilitechM:
   abilities: []
 
 Character.NightLinkMoxF:
-  $base: Character.mox_elite2_fmelee2_katana_wa
+  $base: Character.valentinos_grunt1_ranged1_nue_wa
   reactionPreset: ReactionPresets.NoReaction
   baseAttitudeGroup: neutral
   affiliation: Factions.Unaffiliated
   abilities: []
 
 Character.NightLinkMoxM:
-  $base: Character.mox_grunt1_ranged1_lexington_ma
+  $base: Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma
   reactionPreset: ReactionPresets.NoReaction
   baseAttitudeGroup: neutral
   affiliation: Factions.Unaffiliated

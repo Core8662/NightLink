@@ -12,29 +12,16 @@ M.CANDIDATES = {
         "Character.NightLinkPuppetF",
         "Character.NightLinkMercF",
         "Character.afterlife_merc_netrunner_w_hard",
-        "Character.afterlife_merc_solo_w_hard",
-        "Character.mox_elite2_fmelee2_katana_wa",
-        "Character.mox_grunt1_ranged1_lexington_wa",
-        "Character.tyger_claws_gangster1_ranged1_lexington_wa",
-        "Character.tyger_claws_gangster1_ranged1_saratoga_wa",
-        "Character.militech_ranger1_ranged1_saratoga_wa",
         "Character.valentinos_grunt1_ranged1_nue_wa",
-        "Character.maelstrom_grunt1_ranged1_lexington_wa",
-        "Character.scavenger_grunt1_ranged1_lexington_wa",
-        "Character.sixth_street_grunt1_ranged1_lexington_wa",
-        "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
+        "Character.Panam",
     },
     M = {
         "Character.NightLinkPuppetM",
         "Character.NightLinkMercM",
         "Character.kab_tyger_claws_gangster1_ranged1_copperhead_ma",
-        "Character.afterlife_merc_solo_m_hard",
-        "Character.afterlife_merc_netrunner_m_hard",
         "Character.militech_ranger1_ranged1_saratoga_ma",
         "Character.valentinos_grunt1_ranged1_nue_ma",
-        "Character.mox_grunt1_ranged1_lexington_ma",
-        "Character.maelstrom_grunt1_ranged1_lexington_ma",
-        "Character.scavenger_grunt1_ranged1_lexington_ma",
+        "Character.Takemura",
     },
 }
 
@@ -82,9 +69,13 @@ M.puppets = {} -- [peerId] = { id, gender, presetIdx, lookItems, pendingLook, ..
 M.pendingMeta = {} -- [peerId] = { gender, presetIdx, lookItems, weapon } buffered before first state packet spawns puppet
 M.resolvedRecord = {}
 
-local function resolveRecord(gender, presetIdx)
+local function resolveRecord(gender, presetIdx, overrideRecord)
     ensureVBodyTweakSetup()
     gender = (gender == "M") and "M" or "F"
+    if overrideRecord and overrideRecord ~= "" then
+        local okO, recO = pcall(function() return TweakDB:GetRecord(overrideRecord) end)
+        if okO and recO then return overrideRecord end
+    end
     local pIdx = tonumber(presetIdx) or 1
     if pIdx < 1 or pIdx > #M.PRESETS then pIdx = 1 end
     -- Always honor explicit preset selection (1..5) first
@@ -818,7 +809,7 @@ function M.cleanupOrphans()
     end)
 end
 
-function M.spawn(peerId, x, y, z, yaw, gender, presetIdx)
+function M.spawn(peerId, x, y, z, yaw, gender, presetIdx, overrideRecord)
     M.cleanupOrphans()
     local meta = M.pendingMeta[peerId]
     local prev = M.puppets[peerId]
@@ -839,10 +830,11 @@ function M.spawn(peerId, x, y, z, yaw, gender, presetIdx)
 
     local okDes, des = pcall(function() return Game.GetDynamicEntitySystem() end)
     if not (okDes and des) then
+        print("[NightLink] Puppet spawn skipped: DynamicEntitySystem unavailable")
         return false
     end
 
-    local recName = resolveRecord(gender, pIdx)
+    local recName = resolveRecord(gender, pIdx, overrideRecord)
     local spec = DynamicEntitySpec.new()
     local okRec = pcall(function() spec.recordID = TweakDBID.new(recName) end)
     if not okRec then
@@ -859,12 +851,13 @@ function M.spawn(peerId, x, y, z, yaw, gender, presetIdx)
 
     local ok, id = pcall(function() return des:CreateEntity(spec) end)
     if not (ok and id) then
-        print("[NightLink] Puppet spawn failed: " .. tostring(id))
+        print("[NightLink] Puppet spawn failed rec=" .. tostring(recName) .. ": " .. tostring(id))
         return false
     end
 
     M.puppets[peerId] = {
         id = id,
+        recName = recName,
         gender = gender,
         presetIdx = pIdx,
         lookItems = keepItems,

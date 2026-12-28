@@ -48,7 +48,7 @@ M.STRESS_NPC_FIRST = 9001
 M.STRESS_NPC_COUNT = 24
 M.STRESS_VEH_FIRST = 91
 M.STRESS_VEH_COUNT = 3
-M.STRESS_NPC_REC = "Character.tyger_claws_grunt1_ranged1_lexington_wa"
+M.STRESS_NPC_REC = "Character.NightLinkMercF"
 M.STRESS_VEH_REC = "Vehicle.v_standard2_archer_hella_player"
 
 local function saveCurrentSpot()
@@ -103,11 +103,8 @@ function M.spawnLabPuppet(puppets)
     M.baseX, M.baseY, M.baseZ, M.yaw = x, y, z, yaw
     M.orbitAngle = 0
 
-    -- Force exact record for the selected gender slot without mutating permanent tables
-    local prevRes = puppets.resolvedRecord[entry.gender]
-    puppets.resolvedRecord[entry.gender] = entry.rec
-    local ok = puppets.spawn(M.PEER_ID, x, y, z, yaw, entry.gender)
-    puppets.resolvedRecord[entry.gender] = prevRes
+    -- Explicitly pass overrideRecord so Debug Lab always spawns the selected NPC record
+    local ok = puppets.spawn(M.PEER_ID, x, y, z, yaw, entry.gender, nil, entry.rec)
 
     M.spawned = ok
     M.armed = false
@@ -136,7 +133,7 @@ function M.bringToMe(puppets)
     M.statusMsg = "Brought lab puppet 2.5m in front"
 end
 
-function M.startStress(puppets, npcs, vehicles)
+function M.startStress(puppets, npcs, vehicles, presetIdx)
     local pl = Game.GetPlayer()
     if not pl then
         M.statusMsg = "Load a save before starting 8P stress"
@@ -148,13 +145,14 @@ function M.startStress(puppets, npcs, vehicles)
     M.stressAccum = 0
     M.stressAngle = 0
     if puppets then
+        local pIdx = (presetIdx and tonumber(presetIdx)) or 2
         for i = 0, M.STRESS_PUPPET_COUNT - 1 do
             local pid = M.STRESS_PUPPET_FIRST + i
             local ang = (i / M.STRESS_PUPPET_COUNT) * math.pi * 2.0
             local px = pos.x + math.cos(ang) * 5.0
             local py = pos.y + math.sin(ang) * 5.0
             local gender = (i % 2 == 0) and "F" or "M"
-            puppets.spawn(pid, px, py, pos.z, 0.0, gender)
+            puppets.spawn(pid, px, py, pos.z, 0.0, gender, pIdx)
         end
     end
     M.statusMsg = "8P stress RUNNING (7P + 24NPC + 3Veh @ 60Hz)"
@@ -311,7 +309,7 @@ function M.drawTab(puppets, state, sync, appearance, world, combat, npcs, vehicl
     end
     if not M.stressActive then
         if ImGui.Button("Start 8P Stress (7P+24NPC+3Veh @ 60Hz)", 310, 0) then
-            M.startStress(puppets, npcs, vehicles)
+            M.startStress(puppets, npcs, vehicles, state and state.puppetPreset or nil)
         end
     else
         ImGui.PushStyleColor(ImGuiCol.Button, 0.72, 0.16, 0.20, 1.0)
@@ -500,8 +498,8 @@ function M.drawTab(puppets, state, sync, appearance, world, combat, npcs, vehicl
                 end
             end)
             ImGui.Separator()
-            ImGui.TextDisabled(string.format("ent=%s | inHand=%s | wrap=%s | flags=%d",
-                ent and "OK" or "NIL", tostring(inHand), tostring(p.wrapType), p.flags or 0))
+            ImGui.TextDisabled(string.format("rec=%s | ent=%s | inHand=%s | wrap=%s | flags=%d",
+                tostring(p.recName), ent and "OK" or "NIL", tostring(inHand), tostring(p.wrapType), p.flags or 0))
             ImGui.TextDisabled(string.format("pos=(%.2f, %.2f, %.2f) | yaw=%.1f",
                 p.x or 0, p.y or 0, p.z or 0, p.yaw or 0))
         end

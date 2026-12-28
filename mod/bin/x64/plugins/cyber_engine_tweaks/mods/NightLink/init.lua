@@ -126,6 +126,7 @@ local function loadPrefs()
     ui.roomCode = cfg.roomCode
     ui.roomPassword = cfg.roomPassword or ""
     ui.puppetPreset = tonumber(cfg.puppetPreset) or 1
+    state.puppetPreset = ui.puppetPreset
     appearance.presetIdx = ui.puppetPreset
     combat.friendlyFire = cfg.friendlyFire
     npcs.enabled = cfg.npcSync
@@ -422,6 +423,7 @@ local function drawUI()
                     if sel then ImGui.PushStyleColor(ImGuiCol.Button, 0.16, 0.62, 0.68, 1.0) end
                     if ImGui.Button(pr.label .. "##pp" .. i) then
                         ui.puppetPreset = i
+                        state.puppetPreset = i
                         appearance.presetIdx = i
                         savePrefs()
                         if state.connected then appearance.broadcastNow() end
