@@ -220,6 +220,33 @@ void NightLink_GetInterpState(RED4ext::IScriptable*, RED4ext::CStackFrame* aFram
     ReturnString(aOut, g_net.GetInterpolatedState(static_cast<uint8_t>(peerId), d));
 }
 
+void NightLink_GetClockMs(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void* aOut,
+                          const RED4ext::rtti::IType*) {
+    aFrame->code++;
+    int32_t ms = static_cast<int32_t>(g_net.GetClockMs() & 0x7FFFFFFFULL);
+    if (aOut) *static_cast<int32_t*>(aOut) = ms;
+}
+
+void NightLink_ValidateHit(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void* aOut,
+                           const RED4ext::rtti::IType*) {
+    int32_t targetPeerId = 0;
+    int32_t rewindMs = 0;
+    float hx = 0.0f, hy = 0.0f, hz = 0.0f, maxRadius = 0.90f;
+    RED4ext::GetParameter(aFrame, &targetPeerId);
+    RED4ext::GetParameter(aFrame, &rewindMs);
+    RED4ext::GetParameter(aFrame, &hx);
+    RED4ext::GetParameter(aFrame, &hy);
+    RED4ext::GetParameter(aFrame, &hz);
+    RED4ext::GetParameter(aFrame, &maxRadius);
+    aFrame->code++;
+    if (targetPeerId < 0 || targetPeerId > 255) {
+        ReturnBool(aOut, false);
+        return;
+    }
+    uint32_t rw = (rewindMs < 0) ? 0u : static_cast<uint32_t>(rewindMs);
+    ReturnBool(aOut, g_net.ValidateHit(static_cast<uint8_t>(targetPeerId), rw, hx, hy, hz, maxRadius));
+}
+
 } // namespace
 
 RED4EXT_C_EXPORT void RED4EXT_CALL RegisterTypes() {}
@@ -329,6 +356,20 @@ RED4EXT_C_EXPORT void RED4EXT_CALL PostRegisterTypes() {
         f->flags = flags; f->AddParam("Int32", "peerId"); f->AddParam("Int32", "delayMs"); f->SetReturnType("String");
         rtti->RegisterFunction(f);
     }
+    {
+        auto f = RED4ext::CGlobalFunction::Create("NightLink_GetClockMs", "NightLink_GetClockMs", &NightLink_GetClockMs);
+        f->flags = flags; f->SetReturnType("Int32");
+        rtti->RegisterFunction(f);
+    }
+    {
+        auto f = RED4ext::CGlobalFunction::Create("NightLink_ValidateHit", "NightLink_ValidateHit", &NightLink_ValidateHit);
+        f->flags = flags;
+        f->AddParam("Int32", "targetPeerId"); f->AddParam("Int32", "rewindMs");
+        f->AddParam("Float", "hx"); f->AddParam("Float", "hy"); f->AddParam("Float", "hz");
+        f->AddParam("Float", "maxRadius");
+        f->SetReturnType("Bool");
+        rtti->RegisterFunction(f);
+    }
 }
 
 RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle,
@@ -360,7 +401,7 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle,
 RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo* aInfo) {
     aInfo->name = L"NightLink";
     aInfo->author = L"NightLink Contributors";
-    aInfo->version = RED4EXT_V1_SEMVER(1, 3, 0);
+    aInfo->version = RED4EXT_V1_SEMVER(1, 4, 0);
     aInfo->runtime = RED4EXT_V1_RUNTIME_VERSION_LATEST;
     aInfo->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }

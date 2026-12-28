@@ -293,7 +293,7 @@ local function drawOverlayExtras(sw, sh, peers, clock, dt)
     ImGui.End()
 end
 
-function M.draw(state, uiName, peers, clock, localHp, localStars, localInVehicle, localDowned, incomingHack, dt)
+function M.draw(state, uiName, peers, clock, localHp, localStars, localInVehicle, localDowned, incomingHack, dt, saveMismatch)
     M.lastClock = clock or M.lastClock
     if not (state and state.connected) then return end
     if state.inPreGame then return end
@@ -426,6 +426,13 @@ function M.draw(state, uiName, peers, clock, localHp, localStars, localInVehicle
             ImGui.PushStyleColor(ImGuiCol.FrameBg, 0.10, 0.06, 0.06, 0.90)
             ImGui.ProgressBar(frac, barW, 8, "")
             ImGui.PopStyleColor(2)
+        end
+
+        -- Read-only join-time save divergence warning banner (M4 Goal 2 prep)
+        if saveMismatch then
+            ImGui.Separator()
+            ImGui.TextColored(1.0, 0.78, 0.18, 1.0, "// SAVE DIVERGENCE")
+            ImGui.TextColored(0.95, 0.85, 0.55, 0.90, string.format("Quest state differs from %s", tostring(saveMismatch.peerName or "peer")))
         end
     end
     ImGui.End()

@@ -1,5 +1,5 @@
--- NightLink Co-op v1.2.0 (Patch 2.51)
--- Zero-Steam Direct-IP, Room-Code Relay & Spatial UDP Voice multiplayer for Cyberpunk 2077 2.51.
+-- NightLink Co-op v1.4.0 (Patch 2.51)
+-- Zero-Steam Direct-IP, Room-Code Relay (NLK1 v6 AEAD) & Wideband Opus Spatial UDP Voice multiplayer for Cyberpunk 2077 2.51.
 
 local config = require("config")
 local puppets = require("puppets")
@@ -57,6 +57,7 @@ local state = {
     weaponTimer = 0,
     voiceTimer = 0,
     lastWeapon = "none",
+    lastLeftWeapon = "none",
     lastPos = nil,
     role = "idle",
     connected = false,
@@ -66,6 +67,14 @@ local state = {
     lastError = "",
     inPreGame = true,
     avgFrameMs = 0.0,
+    p95FrameMs = 0.0,
+    maxFrameMs = 0.0,
+    frameSamples = {},
+    frameIdx = 0,
+    gcKb = 0.0,
+    gcRateKb = 0.0,
+    gcTimer = 0.0,
+    lastGcKb = 0.0,
     localHp = 100.0,
     localInVehicle = false,
 }
@@ -183,6 +192,26 @@ local function getEquippedWeaponRecord(player)
         return "none"
     end)
     return (ok and rec) or "none"
+end
+
+local function normalizeWeaponRec(name)
+    if not name or name == "" or string.match(name, "^<") then return "none" end
+    return name
+end
+
+local function getEquippedDualWeapons(player)
+    if NightLinkBridge and NightLinkBridge.ReadDualWeapons then
+        local ok, raw = pcall(function() return NightLinkBridge.ReadDualWeapons() end)
+        if ok and type(raw) == "string" then
+            local bar = string.find(raw, "|", 1, true)
+            if bar then
+                return normalizeWeaponRec(string.sub(raw, 1, bar - 1)),
+                       normalizeWeaponRec(string.sub(raw, bar + 1))
+            end
+            return normalizeWeaponRec(raw), "none"
+        end
+    end
+    return getEquippedWeaponRecord(player), "none"
 end
 
 local function getLocalFlags(player)
@@ -334,12 +363,12 @@ end
 local function drawUI()
     if not ui.open then return end
     ImGui.SetNextWindowSize(500, 640, ImGuiCond.FirstUseEver)
-    if not ImGui.Begin("NightLink Co-op v1.3.0") then ImGui.End() return end
+    if not ImGui.Begin("NightLink Co-op v1.4.0") then ImGui.End() return end
 
     parseStatus()
     if not nativeAvailable() then
         ImGui.TextColored(1.0, 0.35, 0.35, 1.0, "NightLink.dll / NightLink.reds not loaded!")
-        ImGui.TextWrapped("Run Launch_NightLink_Installer.bat to install Patch 2.51 dependencies and NightLink v1.2.0.")
+        ImGui.TextWrapped("Run NightLink_Installer.exe to install Patch 2.51 dependencies and NightLink v1.4.0.")
         ImGui.End()
         return
     end
@@ -431,10 +460,17 @@ local function drawUI()
                 ImGui.Separator()
             end
             local anyPeer = false
+            ImGui.TextDisabled("Local Scene: " .. tostring(scenes.tierLabel(scenes.localTier)))
+            if quests.saveMismatch then
+                ImGui.TextColored(1.0, 0.78, 0.18, 1.0,
+                    string.format("Save mismatch with %s (read-only check)", tostring(quests.saveMismatch.peerName or "peer")))
+            end
             for pid, p in pairs(sync.peers) do
                 anyPeer = true
                 local stars = (p.stars and p.stars > 0) and string.format(" [*:%d]", p.stars) or ""
-                local badges = (p.inVehicle and " [CAR]" or "") .. (p.downed and " [DOWNED]" or "") .. stars
+                local tier = scenes.peerTiers and scenes.peerTiers[pid] or 1
+                local tierBadge = (tier > 1) and string.format(" [T%d]", tier) or ""
+                local badges = (p.inVehicle and " [CAR]" or "") .. (p.downed and " [DOWNED]" or "") .. stars .. tierBadge
                 ImGui.Text(string.format("#%d %s (HP %.0f%%)%s", pid, p.name, p.hp or 100, badges))
                 if p.hasState then
                     ImGui.SameLine()
@@ -563,7 +599,7 @@ local function drawUI()
         end
 
         if ImGui.BeginTabItem("Voice") then
-            ImGui.TextWrapped("Spatial UDP Voice (8 kHz G.711 mu-law via Windows winmm — zero Steam/Epic).")
+            ImGui.TextWrapped("Spatial UDP Voice (16 kHz wideband Opus, 20 kbps, FEC/PLC via Windows winmm — zero Steam/Epic).")
             local vVal, vCh = ImGui.Checkbox("Enable Voice Chat", ui.voiceEnabled)
             if vCh then
                 ui.voiceEnabled = vVal
@@ -604,7 +640,7 @@ local function drawUI()
         end
 
         if ImGui.BeginTabItem("Debug") then
-            debuglab.drawTab(puppets, state, sync, appearance, world, combat, npcs)
+            debuglab.drawTab(puppets, state, sync, appearance, world, combat, npcs, vehicles)
             ImGui.EndTabItem()
         end
 
@@ -623,15 +659,17 @@ registerForEvent("onInit", function()
             pcall(NightLink_VoiceEnable, true)
         end
     end
+    state.lastGcKb = collectgarbage("count")
+    state.gcKb = state.lastGcKb
     state.ready = true
-    print("[NightLink] v1.3.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
+    print("[NightLink] v1.4.0 initialized (native plugin available: " .. tostring(nativeAvailable()) .. ")")
 end)
 
 registerForEvent("onOverlayOpen", function() ui.open = true end)
 registerForEvent("onOverlayClose", function() ui.open = false end)
 registerForEvent("onDraw", function()
     drawUI()
-    hud.draw(state, ui.name, sync.peers, state.clock, state.localHp or 100.0, world.lastOwnStars or 0, state.localInVehicle == true, combat.downed, cyberware.incomingHack, state.lastDt or 0.016)
+    hud.draw(state, ui.name, sync.peers, state.clock, state.localHp or 100.0, world.lastOwnStars or 0, state.localInVehicle == true, combat.downed, cyberware.incomingHack, state.lastDt or 0.016, quests.saveMismatch)
 end)
 
 registerForEvent("onUpdate", function(dt)
@@ -667,6 +705,7 @@ registerForEvent("onUpdate", function(dt)
         localId = state.localId,
         localName = ui.name,
         peerCount = state.peerCount,
+        pingMs = state.pingMs,
     }
     local okP, batch = pcall(NightLink_Poll)
     if okP and type(batch) == "string" and batch ~= "" then
@@ -698,10 +737,11 @@ registerForEvent("onUpdate", function(dt)
             state.weaponTimer = 0
             local player = Game.GetPlayer()
             if player and state.connected then
-                local rec = getEquippedWeaponRecord(player)
-                if rec ~= state.lastWeapon then
-                    state.lastWeapon = rec
-                    pcall(NightLink_SendEvent, "weapon", rec)
+                local rightRec, leftRec = getEquippedDualWeapons(player)
+                if rightRec ~= state.lastWeapon or leftRec ~= state.lastLeftWeapon then
+                    state.lastWeapon = rightRec
+                    state.lastLeftWeapon = leftRec
+                    pcall(NightLink_SendEvent, "weapon", rightRec .. "|" .. leftRec)
                 end
             end
         end
@@ -720,7 +760,7 @@ registerForEvent("onUpdate", function(dt)
         appearance.tick(dt, state.connected)
         cyberware.tick(dt, state.connected, sync.peers, puppets, npcs, combat.friendlyFire)
         combat.tick(dt, state.connected, state.lastWeapon, sync.peers, nil, npcs.mirrors, hud, state.localId, ui.name, puppets)
-        debuglab.tick(dt, state.clock, puppets)
+        debuglab.tick(dt, state.clock, puppets, npcs, vehicles)
         puppets.update(dt, state.clock, ui.interpDelayMs, vehicles)
         vehicles.update(dt, state.clock)
         npcs.update(dt, state.clock)
@@ -728,10 +768,35 @@ registerForEvent("onUpdate", function(dt)
 
     local ms = (os.clock() - t0) * 1000.0
     state.avgFrameMs = state.avgFrameMs * 0.92 + ms * 0.08
+    state.frameIdx = (state.frameIdx % 120) + 1
+    state.frameSamples[state.frameIdx] = ms
+    state.gcTimer = state.gcTimer + (dt or 0.016)
+    if state.gcTimer >= 1.0 then
+        local elapsed = state.gcTimer
+        state.gcTimer = 0.0
+        local curKb = collectgarbage("count")
+        state.gcRateKb = (curKb - (state.lastGcKb or curKb)) / math.max(0.1, elapsed)
+        state.gcKb = curKb
+        state.lastGcKb = curKb
+        local n = #state.frameSamples
+        if n > 0 then
+            local tmp = {}
+            local mx = 0.0
+            for i = 1, n do
+                local v = state.frameSamples[i] or 0.0
+                tmp[i] = v
+                if v > mx then mx = v end
+            end
+            table.sort(tmp)
+            local p95Idx = math.max(1, math.min(n, math.ceil(n * 0.95)))
+            state.p95FrameMs = tmp[p95Idx] or 0.0
+            state.maxFrameMs = mx
+        end
+    end
 end)
 
 registerForEvent("onShutdown", function()
-    debuglab.cleanup(puppets)
+    debuglab.cleanup(puppets, npcs, vehicles)
     savePrefs()
     if nativeAvailable() then pcall(NightLink_VoiceEnable, false) end
     doDisconnect()

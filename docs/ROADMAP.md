@@ -1,4 +1,4 @@
-# NightLink Full Co-op Roadmap (`v0.1` → `v1.2.0`)
+# NightLink Full Co-op Roadmap (`v0.1` → `v1.4.0`)
 
 NightLink is an open-source, MIT-licensed, **zero-Steam / zero-Epic / zero-telemetry** multiplayer co-op mod for **Cyberpunk 2077 Patch 2.51+**, built around a patch-resilient RED4ext RTTI native plugin (`NightLink.dll`), lightweight Lua/Redscript scripts, and an optional standalone Rust UDP relay (`nightlink_relay.exe`).
 
@@ -44,7 +44,22 @@ NightLink is an open-source, MIT-licensed, **zero-Steam / zero-Epic / zero-telem
 - [x] **Non-Story Combat Puppets, Async Weapon Equip, Sandevistan/Optical Camo & PvP Quickhacks (`v1.1.0`).**
 - [x] **10/10 Direct-IP + 10/10 Live Relay Automated Tests.**
 
-## Milestone 6 — PvP Polish, World Devices, Telemetry & CI (`v1.2.0` — Code Complete)
+## Milestone 7 — Hardening, Real Combat & Scale Foundation (`v1.4.0` — Code Complete)
+- [x] **M0 — 8-Player Synthetic Stress Harness:** `debuglab.lua` spawns 7 orbiting puppets + 24 NPCs + 3 slerping vehicles at 60 Hz with avg/p95/max frame time, Lua GC (`KB` & `KB/s`), and `tamper` / `replay` drop counters.
+- [x] **M1 — NLK1 `v6` Encrypted Transport & Hardened Relay:** Vendored Monocypher `4.0.3` (X25519 + BLAKE2b + XChaCha20-Poly1305 AEAD), 64-bit sliding anti-replay window, fresh outer counter per reliable retransmit, congestion pacing, plus relay token-bucket rate limiting, bad-PIN IP backoff, and opaque `PKT_ENCRYPTED (15)` forwarding (`6/6` Rust unit tests).
+- [x] **M2 — Hot-Loop Migration & Dual Weapons:** Redscript `ApplyEntityTransform` / `ApplyVehicleTransformQuat`, delta-gated `LookAtAddEvent`, and dual weapon-slot tracking (`WeaponRight` + `WeaponLeft`).
+- [x] **M3 — Engine-Native Combat Pipeline:** `DamageSystem.ConvertHitDataToDamageInfo` (strips `ImmortalTarget`) & `NPCPuppet.DamagePipelineFinalized` hooks, exact head hit-shape detection, timestamped `hit` claims, `200 ms` capsule rewind validation (`NightLink_ValidateHit`), and `EnforcePvpNoDilation` for PvP cyberware.
+- [x] **M4 — Wideband Opus Voice & Campaign Prep:** Statically linked `libopus v1.5.2` (16 kHz, 20 kbps, 20 ms frames, FEC/PLC) over `winmm.lib`, 5-Tier Scene State Machine (`scenes.lua`), and read-only join-time save fingerprint + `// SAVE DIVERGENCE` HUD banner (`quests.lua`, `hud.lua`).
+- [x] **M5 — Automated Verification & CI:** `18/18` Direct-IP + `18/18` Live Relay + `6/6` Rust unit tests, updated `.github/workflows/ci.yml` and `release.yml`, and `v1.4.0` launcher/packaging.
+- [ ] **Live Multi-PC Patch 2.51 Playtest & Tag `v1.4.0`:** Validate V-body rendering, 8P frame budget, Opus voice under jitter, and real PvP hitbox sync live.
+
+## Deferred to `v1.5+`
+- [ ] **Headless Rust PvP Match Arbiter** (`nightlink_relay.exe --arbiter`).
+- [ ] **`sav.dat` Save-Splicing & Isolated Co-op Save Slots.**
+
+---
+
+## Milestone 6 — PvP Polish, World Devices, Telemetry & CI (`v1.2.0` – `v1.3.0` — Done)
 - [x] **Workstream 1 — Destructible Props, Lifts & Hackable Devices:** Redscript `0.5.32`-safe `ExplosiveDevice.Explode`, `GameObject.OnHit` (gated by `PhysicalDestructionComponent`), `ScriptableDeviceComponentPS.SetDeviceState`, `!IsLiftDoor()` loop suppression, and persistent `World` tab toggles.
 - [x] **Workstream 2 — 2-Player PvP, 60 Hz Aim Tracking & Automatic Quickhack Scanner Hook:** `LookAtAddEvent` (`RightHand` + `Eyes`), `OnStatusEffectApplied` scanner upload capture, headshot detection (`1.6x`), hitmarker + floating damage, kill/downed feed, and toggleable PvP Scoreboard.
 - [x] **Workstream 3 — 3D Overhead Nameplates, Directional Strafing, Seating & Presets:** 3D-to-2D nameplates (60 m), local-space strafing (`animMotionTableAction` 3/6/8/9), driver seating & clean exit wrapper reset, and 5 selectable non-story combat NPC presets.

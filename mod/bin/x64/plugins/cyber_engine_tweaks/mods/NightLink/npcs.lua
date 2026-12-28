@@ -210,12 +210,19 @@ function M.update(dt, now)
                     m.z = m.z + dz * alpha
                     m.yaw = lerpAngleDeg(m.yaw, m.tyaw, alpha)
                 end
-                local okWt = pcall(function()
-                    local wt = WorldTransform.new()
-                    wt:SetPosition(Vector4.new(m.x, m.y, m.z, 1))
-                    wt:SetOrientationEuler(EulerAngles.new(0, 0, m.yaw))
-                    ent:SetWorldTransform(wt)
-                end)
+                local okWt = false
+                if NightLinkBridge and NightLinkBridge.ApplyEntityTransform then
+                    local okB, resB = pcall(function() return NightLinkBridge.ApplyEntityTransform(ent, m.x, m.y, m.z, m.yaw) end)
+                    okWt = okB and resB == true
+                end
+                if not okWt then
+                    okWt = pcall(function()
+                        local wt = WorldTransform.new()
+                        wt:SetPosition(Vector4.new(m.x, m.y, m.z, 1))
+                        wt:SetOrientationEuler(EulerAngles.new(0, 0, m.yaw))
+                        ent:SetWorldTransform(wt)
+                    end)
+                end
                 if not okWt and tp then
                     pcall(function()
                         tp:Teleport(ent, Vector4.new(m.x, m.y, m.z, 1), EulerAngles.new(0, 0, m.yaw))

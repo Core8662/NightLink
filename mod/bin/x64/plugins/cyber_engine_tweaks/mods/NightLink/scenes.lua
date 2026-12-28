@@ -1,7 +1,18 @@
--- NightLink v1.0.0 - Cutscene Skip Voting & Braindance Timeline Sync.
+-- NightLink v1.4.0 - 5-Tier Scene State Machine, Cutscene Skip Voting & Braindance Timeline Sync.
 
 local M = {}
 
+M.TIER_LABELS = {
+    [1] = "Tier 1 (Free-Roam)",
+    [2] = "Tier 2 (Staged Walk)",
+    [3] = "Tier 3 (Limited/Seated)",
+    [4] = "Tier 4 (FPP Cutscene)",
+    [5] = "Tier 5 (Full Cutscene)",
+}
+M.localTier = 1
+M.peerTiers = {} -- [peerId] = 1..5
+M.tierTimer = 0
+M.TIER_INTERVAL = 0.5
 M.skipVotes = {} -- [peerId] = true
 M.bdTimer = 0
 M.BD_INTERVAL = 0.5
@@ -47,8 +58,39 @@ function M.clearSkipVotes()
     M.skipVotes = {}
 end
 
+function M.handleSceneTier(peerId, payload)
+    local t = math.floor(tonumber(payload) or 1)
+    if t < 1 then t = 1 elseif t > 5 then t = 5 end
+    if peerId ~= nil then
+        M.peerTiers[peerId] = t
+    end
+end
+
+function M.tierLabel(tier)
+    return M.TIER_LABELS[tier or 1] or ("Tier " .. tostring(tier or 1))
+end
+
 function M.tick(dt, now, isHost, connected)
-    if not (isHost and connected) then return end
+    if not connected then return end
+
+    -- 5-Tier Scene State Machine (broadcast only on tier transitions)
+    M.tierTimer = M.tierTimer + (dt or 0)
+    if M.tierTimer >= M.TIER_INTERVAL then
+        M.tierTimer = 0
+        if NightLinkBridge and NightLinkBridge.GetSceneTier then
+            local okT, tv = pcall(function() return NightLinkBridge.GetSceneTier() end)
+            if okT and tonumber(tv) then
+                local tier = math.floor(tonumber(tv))
+                if tier < 1 then tier = 1 elseif tier > 5 then tier = 5 end
+                if tier ~= M.localTier then
+                    M.localTier = tier
+                    pcall(NightLink_SendEvent, "scene_tier", tostring(tier))
+                end
+            end
+        end
+    end
+
+    if not isHost then return end
     M.bdTimer = M.bdTimer + (dt or 0)
     if M.bdTimer < M.BD_INTERVAL then return end
     M.bdTimer = 0
@@ -91,6 +133,9 @@ function M.handleBd(payload, now)
 end
 
 function M.reset()
+    M.localTier = 1
+    M.peerTiers = {}
+    M.tierTimer = 0
     M.skipVotes = {}
     M.lastBdTime = -1
     M.remoteBd = nil

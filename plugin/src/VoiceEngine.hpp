@@ -9,14 +9,15 @@
 
 namespace nightlink {
 
-inline constexpr uint32_t kVoiceSampleRate = 8000;
-inline constexpr size_t kVoiceFrameSamples = 160; // 20 ms at 8 kHz
-inline constexpr size_t kVoiceFrameBytes = 160;   // G.711 mu-law (1 byte/sample = 8 KB/s)
+// Wideband 16 kHz Opus VoIP (20 ms frames = 320 samples, 16-24 kbps with in-band FEC & PLC).
+inline constexpr uint32_t kVoiceSampleRate = 16000;
+inline constexpr size_t kVoiceFrameSamples = 320; // 20 ms at 16 kHz
+inline constexpr size_t kVoiceMaxPacketBytes = 256; // 2B seq + <=254B Opus payload
 
-// Pure Windows winmm spatial voice engine (zero external audio DLLs, zero Steam/Epic).
+// Pure Windows winmm spatial voice engine with statically linked libopus (zero external DLLs).
 class VoiceEngine {
 public:
-    using CaptureCallback = std::function<void(const uint8_t* mulaw, size_t len)>;
+    using CaptureCallback = std::function<void(const uint8_t* opusPacket, size_t len)>;
 
     VoiceEngine();
     ~VoiceEngine();
@@ -33,19 +34,35 @@ public:
     void SetPeerDistance(uint8_t peerId, float meters);
     void ClearPeerDistances();
 
-    // Decodes incoming mu-law frame with spatial attenuation and queues playback.
-    void PushRemoteAudio(uint8_t peerId, const uint8_t* mulaw, size_t len);
+    // Decodes incoming seq-prefixed Opus frame with FEC/PLC & spatial attenuation.
+    void PushRemoteAudio(uint8_t peerId, const uint8_t* opusPacket, size_t len);
 
-    // ITU-T G.711 mu-law helpers (also used by unit tests).
+    // Test & diagnostic helpers (no audio device required).
+    bool EncodePcmForTest(const int16_t* pcm320, std::vector<uint8_t>& outPacket);
+    bool DecodePacketForTest(uint8_t peerId, const uint8_t* pkt, size_t len,
+                             std::vector<int16_t>& outPcm320, bool& usedPlc);
+    bool DecodePlcForTest(uint8_t peerId, std::vector<int16_t>& outPcm320);
+
+    // Legacy ITU-T G.711 mu-law helpers (kept for backward unit-test coverage).
     static uint8_t MuLawEncode(int16_t pcm);
     static int16_t MuLawDecode(uint8_t u);
     static float SpatialGain(float distanceMeters);
 
 private:
+    struct PeerDecoder {
+        void* dec = nullptr; // OpusDecoder*
+        bool hasSeq = false;
+        uint16_t lastSeq = 0;
+    };
+
+    bool EnsureEncoderLocked();
+    void* EnsureDecoderLocked(uint8_t peerId, PeerDecoder*& outState);
+    void DestroyCodecsLocked();
+
     bool OpenDevices();
     void CloseDevices();
     void OnWaveInBlock(void* hdrPtr);
-    void PlayMixedFrame(const uint8_t* mulaw, size_t len, float gain);
+    void PlayPcmFrame(const int16_t* pcm, size_t len, float gain);
 
     std::atomic<bool> m_enabled{false};
     std::atomic<bool> m_pttActive{false};
@@ -56,6 +73,11 @@ private:
 
     std::mutex m_distMutex;
     std::unordered_map<uint8_t, float> m_peerDist;
+
+    std::mutex m_codecMutex;
+    void* m_encoder = nullptr; // OpusEncoder*
+    uint16_t m_txSeq = 0;
+    std::unordered_map<uint8_t, PeerDecoder> m_decoders;
 
     std::mutex m_audioMutex;
     void* m_waveIn = nullptr;

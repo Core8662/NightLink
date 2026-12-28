@@ -102,6 +102,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/WopsS/RED4ext.SDK.git plugin/vendor/RED4ext.SDK
 
+      - name: Build static libopus v1.5.2
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_opus.ps1
+
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -112,15 +116,20 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path "build/obj", "build/test", "mod/red4ext/plugins/NightLink" -Force | Out-Null
 
+          Write-Host "Compiling Monocypher 4.0.3 (C)..."
+          & cl.exe /nologo /TC /O2 /MD /W3 /c /D_CRT_SECURE_NO_WARNINGS plugin/src/crypto/monocypher.c /Fobuild/monocypher.obj
+          if ($LASTEXITCODE -ne 0) { throw "monocypher.c compile failed ($LASTEXITCODE)" }
+
           $pluginSources = @(Get-ChildItem -Path "plugin/src" -Filter "*.cpp" | ForEach-Object { $_.FullName })
           $dllArgs = @(
             "/nologo", "/std:c++20", "/O2", "/EHsc", "/MD", "/W3", "/LD",
             "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS",
-            "/Iplugin/vendor/RED4ext.SDK/include", "/Iplugin/src"
+            "/Iplugin/vendor/RED4ext.SDK/include", "/Iplugin/vendor/opus/include", "/Iplugin/src"
           ) + $pluginSources + @(
+            "build/monocypher.obj",
             "/Fobuild/obj/",
             "/Femod/red4ext/plugins/NightLink/NightLink.dll",
-            "/link", "/IMPLIB:build/NightLink.lib", "ws2_32.lib", "user32.lib", "winmm.lib"
+            "/link", "/IMPLIB:build/NightLink.lib", "plugin/vendor/opus/lib/opus.lib", "ws2_32.lib", "user32.lib", "winmm.lib", "bcrypt.lib"
           )
           Write-Host "Compiling NightLink.dll..."
           & cl.exe @dllArgs
@@ -134,17 +143,18 @@ jobs:
           $testArgs = @(
             "/nologo", "/std:c++20", "/O2", "/EHsc", "/MD", "/W3",
             "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS",
-            "/Iplugin/src"
+            "/Iplugin/vendor/opus/include", "/Iplugin/src"
           ) + $testSources + @(
+            "build/monocypher.obj",
             "/Fobuild/test/",
             "/Febuild/nightlink_net_test.exe",
-            "/link", "ws2_32.lib", "winmm.lib"
+            "/link", "plugin/vendor/opus/lib/opus.lib", "ws2_32.lib", "winmm.lib", "bcrypt.lib"
           )
           Write-Host "Compiling nightlink_net_test.exe..."
           & cl.exe @testArgs
           if ($LASTEXITCODE -ne 0) { throw "nightlink_net_test.exe compile failed ($LASTEXITCODE)" }
 
-          Write-Host "Running Direct-IP loopback tests..."
+          Write-Host "Running Direct-IP loopback tests (18/18)..."
           & .\build\nightlink_net_test.exe
           if ($LASTEXITCODE -ne 0) { throw "Direct-IP tests failed ($LASTEXITCODE)" }
 

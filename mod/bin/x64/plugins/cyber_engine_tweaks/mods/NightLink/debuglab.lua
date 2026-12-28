@@ -1,6 +1,6 @@
--- NightLink v1.1.0 - Debug Baseplate & Interactive Puppet Lab
+-- NightLink v1.4.0 - Debug Baseplate, Interactive Puppet Lab & 8-Player Synthetic Stress Harness
 -- Provides flat open test locations, clean-world toggle (sunny noon, no police/traffic),
--- and a local virtual peer (#99) driven through puppets.lua for instant 1-click animation testing.
+-- a local virtual peer (#99) driven through puppets.lua, and a 60 Hz 8-player stress mode.
 
 local M = {}
 
@@ -36,6 +36,20 @@ M.aim = false
 M.armed = false
 M.jumpTimer = 0
 M.reloadTimer = 0
+
+-- M0 8-Player Synthetic Stress Harness (7 puppets + 24 NPCs + 3 vehicles @ 60 Hz)
+M.stressActive = false
+M.stressAccum = 0
+M.stressAngle = 0
+M.STRESS_PUPPET_FIRST = 91
+M.STRESS_PUPPET_COUNT = 7
+M.STRESS_NPC_OWNER = 90
+M.STRESS_NPC_FIRST = 9001
+M.STRESS_NPC_COUNT = 24
+M.STRESS_VEH_FIRST = 91
+M.STRESS_VEH_COUNT = 3
+M.STRESS_NPC_REC = "Character.tyger_claws_grunt1_ranged1_lexington_wa"
+M.STRESS_VEH_REC = "Vehicle.v_standard2_archer_hella_player"
 
 local function saveCurrentSpot()
     if M.savedPos then return end
@@ -122,7 +136,109 @@ function M.bringToMe(puppets)
     M.statusMsg = "Brought lab puppet 2.5m in front"
 end
 
-function M.tick(dt, now, puppets)
+function M.startStress(puppets, npcs, vehicles)
+    local pl = Game.GetPlayer()
+    if not pl then
+        M.statusMsg = "Load a save before starting 8P stress"
+        return false
+    end
+    local pos = pl:GetWorldPosition()
+    M.stressBaseX, M.stressBaseY, M.stressBaseZ = pos.x, pos.y, pos.z
+    M.stressActive = true
+    M.stressAccum = 0
+    M.stressAngle = 0
+    if puppets then
+        for i = 0, M.STRESS_PUPPET_COUNT - 1 do
+            local pid = M.STRESS_PUPPET_FIRST + i
+            local ang = (i / M.STRESS_PUPPET_COUNT) * math.pi * 2.0
+            local px = pos.x + math.cos(ang) * 5.0
+            local py = pos.y + math.sin(ang) * 5.0
+            local gender = (i % 2 == 0) and "F" or "M"
+            puppets.spawn(pid, px, py, pos.z, 0.0, gender)
+        end
+    end
+    M.statusMsg = "8P stress RUNNING (7P + 24NPC + 3Veh @ 60Hz)"
+    return true
+end
+
+function M.stopStress(puppets, npcs, vehicles)
+    if puppets then
+        for i = 0, M.STRESS_PUPPET_COUNT - 1 do
+            puppets.despawn(M.STRESS_PUPPET_FIRST + i)
+        end
+    end
+    if npcs then
+        for i = 0, M.STRESS_NPC_COUNT - 1 do
+            local key = tostring(M.STRESS_NPC_OWNER) .. ":" .. tostring(M.STRESS_NPC_FIRST + i)
+            npcs.despawn(key)
+        end
+    end
+    if vehicles then
+        for i = 0, M.STRESS_VEH_COUNT - 1 do
+            vehicles.despawn(M.STRESS_VEH_FIRST + i)
+        end
+    end
+    M.stressActive = false
+    M.stressAccum = 0
+    M.statusMsg = "8P stress stopped & cleaned up"
+end
+
+function M.tick(dt, now, puppets, npcs, vehicles)
+    if M.stressActive then
+        M.stressAccum = M.stressAccum + (dt or 0.016)
+        local step = 1.0 / 60.0
+        if M.stressAccum >= step then
+            local used = M.stressAccum
+            M.stressAccum = 0
+            M.stressAngle = M.stressAngle + used * 0.75
+            local pl = Game.GetPlayer()
+            local cx, cy, cz = M.stressBaseX or 0, M.stressBaseY or 0, M.stressBaseZ or 0
+            if pl then
+                local pos = pl:GetWorldPosition()
+                cx, cy, cz = pos.x, pos.y, pos.z
+            end
+            if puppets then
+                local r = 5.0
+                for i = 0, M.STRESS_PUPPET_COUNT - 1 do
+                    local pid = M.STRESS_PUPPET_FIRST + i
+                    local ang = M.stressAngle + (i / M.STRESS_PUPPET_COUNT) * math.pi * 2.0
+                    local px = cx + math.cos(ang) * r
+                    local py = cy + math.sin(ang) * r
+                    local vx = -math.sin(ang) * r * 0.75
+                    local vy = math.cos(ang) * r * 0.75
+                    local yaw = math.atan2(-vx, vy) * 180.0 / math.pi
+                    puppets.setState(pid, px, py, cz, yaw, vx, vy, 0.0, 0, now)
+                end
+            end
+            if npcs then
+                local nr = 11.0
+                for i = 0, M.STRESS_NPC_COUNT - 1 do
+                    local nid = M.STRESS_NPC_FIRST + i
+                    local ang = -M.stressAngle * 0.55 + (i / M.STRESS_NPC_COUNT) * math.pi * 2.0
+                    local nx = cx + math.cos(ang) * nr
+                    local ny = cy + math.sin(ang) * nr
+                    local yaw = math.deg(ang) + 90.0
+                    npcs.handleNpcLine(M.STRESS_NPC_OWNER, nid, M.STRESS_NPC_REC, nx, ny, cz, yaw, 100, 0, now)
+                end
+            end
+            if vehicles then
+                local vr = 18.0
+                for i = 0, M.STRESS_VEH_COUNT - 1 do
+                    local vpid = M.STRESS_VEH_FIRST + i
+                    local ang = M.stressAngle * 0.35 + (i / M.STRESS_VEH_COUNT) * math.pi * 2.0
+                    local vxPos = cx + math.cos(ang) * vr
+                    local vyPos = cy + math.sin(ang) * vr
+                    local vtx = -math.sin(ang) * vr * 0.35
+                    local vty = math.cos(ang) * vr * 0.35
+                    local halfYaw = math.atan2(-vtx, vty) * 0.5
+                    local qz = math.sin(halfYaw)
+                    local qw = math.cos(halfYaw)
+                    vehicles.handleState(vpid, M.STRESS_VEH_REC, vxPos, vyPos, cz, 0.0, 0.0, qz, qw, vtx, vty, 0.0, 1, now)
+                end
+            end
+        end
+    end
+
     if not (M.spawned and puppets) then return end
     local p = puppets.puppets[M.PEER_ID]
     if not p then
@@ -166,12 +282,15 @@ function M.tick(dt, now, puppets)
     puppets.setState(M.PEER_ID, x, y, z, yaw, vx, vy, vz, flags, now)
 end
 
-function M.drawTab(puppets, state, sync, appearance, world, combat, npcs)
+function M.drawTab(puppets, state, sync, appearance, world, combat, npcs, vehicles)
     -- Multiplayer live debug tools (for player + player sessions)
     ImGui.TextColored(0.96, 0.24, 0.31, 1.0, "MULTIPLAYER DEBUG (LIVE PEERS)")
     if state then
-        ImGui.TextDisabled(string.format("role=%s | peers=%d | ping=%dms | %.2f ms/frame",
-            tostring(state.role), state.peerCount or 0, state.pingMs or 0, state.avgFrameMs or 0))
+        ImGui.TextDisabled(string.format("role=%s | peers=%d | ping=%dms | frame avg=%.2f p95=%.2f max=%.2f ms",
+            tostring(state.role), state.peerCount or 0, state.pingMs or 0,
+            state.avgFrameMs or 0, state.p95FrameMs or 0, state.maxFrameMs or 0))
+        ImGui.TextDisabled(string.format("Lua GC: %.0f KB (%.1f KB/s)",
+            state.gcKb or 0, state.gcRateKb or 0))
     end
     if type(NightLink_NetStats) == "function" then
         local okN, raw = pcall(NightLink_NetStats)
@@ -186,7 +305,20 @@ function M.drawTab(puppets, state, sync, appearance, world, combat, npcs)
             end
             ImGui.TextDisabled(string.format("Net: loss=%s%% | tx=%s kbps | rx=%s kbps | jitter=%s ms",
                 parts[1] or "0.0", parts[2] or "0.0", parts[3] or "0.0", parts[4] or "0"))
+            ImGui.TextDisabled(string.format("Sec: tx=%s | rx=%s | tamper=%s | replay=%s",
+                parts[5] or "0", parts[6] or "0", parts[7] or "0", parts[8] or "0"))
         end
+    end
+    if not M.stressActive then
+        if ImGui.Button("Start 8P Stress (7P+24NPC+3Veh @ 60Hz)", 310, 0) then
+            M.startStress(puppets, npcs, vehicles)
+        end
+    else
+        ImGui.PushStyleColor(ImGuiCol.Button, 0.72, 0.16, 0.20, 1.0)
+        if ImGui.Button("Stop 8P Stress", 180, 0) then
+            M.stopStress(puppets, npcs, vehicles)
+        end
+        ImGui.PopStyleColor(1)
     end
     if npcs then
         ImGui.TextDisabled(string.format("NPC Sync: hostActive=%d | guestMirrors=%d",
@@ -378,7 +510,10 @@ function M.drawTab(puppets, state, sync, appearance, world, combat, npcs)
     ImGui.TextDisabled(M.statusMsg)
 end
 
-function M.cleanup(puppets)
+function M.cleanup(puppets, npcs, vehicles)
+    if M.stressActive then
+        M.stopStress(puppets, npcs, vehicles)
+    end
     if M.spawned and puppets then
         puppets.despawn(M.PEER_ID)
         M.spawned = false

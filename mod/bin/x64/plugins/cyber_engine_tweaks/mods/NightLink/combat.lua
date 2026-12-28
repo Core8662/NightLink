@@ -199,7 +199,71 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
         pcall(function() NightLinkBridge.HealToPct(2.0) end)
     end
 
-    -- 2. Detect shots fired by magazine ammo drop
+    -- 2. M3 Engine-native hit claim drain (DamagePipelineFinalized hook -> NightLinkHitQueue)
+    local drainedEngineHit = false
+    if NightLinkBridge and NightLinkBridge.PopHitEvent then
+        for _ = 1, 8 do
+            local okH, raw = pcall(function() return NightLinkBridge.PopHitEvent() end)
+            if not (okH and type(raw) == "string" and raw ~= "") then break end
+            drainedEngineHit = true
+            local parts = {}
+            local s = 1
+            while true do
+                local idx = string.find(raw, "|", s, true)
+                if not idx then table.insert(parts, string.sub(raw, s)); break end
+                table.insert(parts, string.sub(raw, s, idx - 1))
+                s = idx + 1
+            end
+            local tHash = tonumber(parts[1]) or 0
+            local dmg = tonumber(parts[2]) or M.BASE_SHOT_DAMAGE
+            local isHead = (parts[3] == "1")
+            local hx = tonumber(parts[4]) or 0.0
+            local hy = tonumber(parts[5]) or 0.0
+            local hz = tonumber(parts[6]) or 0.0
+            local wRec = parts[7] or currentWeapon or "none"
+            local tsMs = 0
+            if type(NightLink_GetClockMs) == "function" then
+                local okT, tv = pcall(NightLink_GetClockMs)
+                if okT and tonumber(tv) then tsMs = math.floor(tonumber(tv)) end
+            end
+
+            local matched = false
+            -- Check remote player puppets first
+            if puppets and puppets.puppets and tHash > 0 then
+                for pid, pp in pairs(puppets.puppets) do
+                    if pp and pp.id then
+                        local okPH, ph = pcall(function() return NightLinkBridge.ShortHash(pp.id) end)
+                        if okPH and ph == tHash then
+                            matched = true
+                            local claim = string.format("%d|%.1f|%d|%d|%.2f|%.2f|%.2f|%s",
+                                pid, dmg, isHead and 1 or 0, tsMs, hx, hy, hz, wRec)
+                            pcall(NightLink_SendEvent, "hit", claim)
+                            if M.friendlyFire then
+                                if hud and hud.triggerHitmarker then hud.triggerHitmarker(dmg, isHead) end
+                                M.recordDamage(localId or 0, localName or "You", dmg)
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+            -- Check mirrored NPCs
+            if not matched and npcMirrors and tHash > 0 then
+                for _, m in pairs(npcMirrors) do
+                    if m.id then
+                        local okNH, nh = pcall(function() return NightLinkBridge.ShortHash(m.id) end)
+                        if okNH and nh == tHash then
+                            pcall(NightLink_SendEvent, "npc_hit", string.format("%d|%d|%.1f", m.owner, m.netId, dmg))
+                            if hud and hud.triggerHitmarker then hud.triggerHitmarker(dmg, isHead) end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Detect shots fired by magazine ammo drop (visual muzzle flash / recoil; fallback hit if DamageSystem quiet)
     if currentWeapon ~= M.lastWeaponRec then
         M.lastWeaponRec = currentWeapon
         M.lastAmmo = getAmmoInMag(player)
@@ -212,18 +276,13 @@ function M.tick(dt, connected, currentWeapon, peers, onDownedChanged, npcMirrors
 
     local ammo = getAmmoInMag(player)
     if M.lastAmmo >= 0 and ammo >= 0 and ammo < M.lastAmmo then
-        local hitPeer, isHeadshot = findAimedPeer(player, peers, puppets)
-        local dmg = isHeadshot and (M.BASE_SHOT_DAMAGE * M.HEADSHOT_MULT) or M.BASE_SHOT_DAMAGE
-        local payload = string.format("%s|%d|%.1f|%d", currentWeapon ~= "" and currentWeapon or "none", hitPeer, dmg, isHeadshot and 1 or 0)
+        -- Emit visual shot cue (hitPeer = -1 when engine DamagePipelineFinalized already claimed exact hit)
+        local payload = string.format("%s|-1|0.0|0", currentWeapon ~= "" and currentWeapon or "none")
         pcall(NightLink_SendEvent, "shot", payload)
-        if hitPeer >= 0 and M.friendlyFire then
-            if hud and hud.triggerHitmarker then hud.triggerHitmarker(dmg, isHeadshot) end
-            M.recordDamage(localId or 0, localName or "You", dmg)
-        elseif hitPeer < 0 and npcMirrors then
+        if not drainedEngineHit and npcMirrors then
             local npcOwner, npcNetId = findAimedNpc(player, npcMirrors)
             if npcOwner ~= nil and npcNetId ~= nil then
                 pcall(NightLink_SendEvent, "npc_hit", string.format("%d|%d|%.1f", npcOwner, npcNetId, M.BASE_SHOT_DAMAGE))
-                if hud and hud.triggerHitmarker then hud.triggerHitmarker(M.BASE_SHOT_DAMAGE, false) end
             end
         end
     end
@@ -414,6 +473,46 @@ function M.handleShot(shooterId, payload, localId, puppets, shooterName)
 
     -- Friendly fire / PvP damage on local player (clamped at 2% to enter Downed cleanly)
     if M.friendlyFire and hitPeer == localId and dmg > 0 then
+        applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
+    end
+end
+
+-- M3 Engine-native timestamped hit claim handler with 200 ms capsule rewind validation
+function M.handleHit(shooterId, payload, localId, puppets, shooterName, pingMs)
+    local parts = {}
+    local start = 1
+    while true do
+        local idx = string.find(payload, "|", start, true)
+        if not idx then table.insert(parts, string.sub(payload, start)); break end
+        table.insert(parts, string.sub(payload, start, idx - 1))
+        start = idx + 1
+    end
+    local targetPeer = tonumber(parts[1]) or -1
+    local dmg = tonumber(parts[2]) or M.BASE_SHOT_DAMAGE
+    local isHeadshot = (parts[3] == "1")
+    local hx = tonumber(parts[5]) or 0.0
+    local hy = tonumber(parts[6]) or 0.0
+    local hz = tonumber(parts[7]) or 0.0
+    local weaponRec = parts[8] or "none"
+
+    if targetPeer < 0 or dmg <= 0 then return end
+
+    -- Validate claim against 200 ms capsule rewind buffer when host has position history
+    if targetPeer ~= localId and type(NightLink_ValidateHit) == "function" then
+        local rewindMs = math.min(200, math.max(0, math.floor((tonumber(pingMs) or 60) * 0.5 + 30)))
+        local okV, valid = pcall(NightLink_ValidateHit, targetPeer, rewindMs, hx, hy, hz, 1.15)
+        if okV and valid == false then
+            return -- rejected stale/impossible hit claim
+        end
+    end
+
+    if shooterId ~= nil then
+        M.recordDamage(shooterId, shooterName, dmg)
+    end
+    if puppets and targetPeer ~= localId then
+        if puppets.pulseHit then puppets.pulseHit(targetPeer) end
+    end
+    if M.friendlyFire and targetPeer == localId then
         applyNonLethalPvpDamage(dmg, shooterId, weaponRec, isHeadshot)
     end
 end

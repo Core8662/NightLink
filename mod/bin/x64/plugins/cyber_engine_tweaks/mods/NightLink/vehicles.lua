@@ -212,12 +212,21 @@ function M.update(dt, now)
             local yaw = quatToYawDeg(v.rx, v.ry, v.rz, v.rw)
             v.yaw = yaw
 
-            local okWt = pcall(function()
-                local wt = WorldTransform.new()
-                wt:SetPosition(Vector4.new(v.x, v.y, v.z, 1))
-                wt:SetOrientation(Quaternion.new(v.rx, v.ry, v.rz, v.rw))
-                ent:SetWorldTransform(wt)
-            end)
+            local okWt = false
+            if NightLinkBridge and NightLinkBridge.ApplyVehicleTransformQuat then
+                local okB, resB = pcall(function()
+                    return NightLinkBridge.ApplyVehicleTransformQuat(ent, v.x, v.y, v.z, v.rx, v.ry, v.rz, v.rw)
+                end)
+                okWt = okB and resB == true
+            end
+            if not okWt then
+                okWt = pcall(function()
+                    local wt = WorldTransform.new()
+                    wt:SetPosition(Vector4.new(v.x, v.y, v.z, 1))
+                    wt:SetOrientation(Quaternion.new(v.rx, v.ry, v.rz, v.rw))
+                    ent:SetWorldTransform(wt)
+                end)
+            end
             if not okWt then
                 pcall(function()
                     tp:Teleport(ent, Vector4.new(v.x, v.y, v.z, 1), EulerAngles.new(0, 0, yaw))

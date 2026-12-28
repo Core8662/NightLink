@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
     }
 
     const char* mode = useRelay ? "RELAY (room NC77)" : "DIRECT IP";
-    std::printf("=== NightLink v1.2.0 Test Suite [%s, port %u] ===\n", mode, port);
+    std::printf("=== NightLink v1.4.0 Test Suite [%s, port %u] ===\n", mode, port);
 
     nightlink::NetCore host, guestA, guestB;
     std::vector<std::string> hMsgs, aMsgs, bMsgs;
@@ -196,24 +196,25 @@ int main(int argc, char** argv) {
     }
     std::printf("PASS 5/14: Reliable M2/M3 events (look, shot, qfact, vote, downed, revive, chat)\n");
 
-    // 6. Native Spatial Voice (PKT_VOICE) + G.711 mu-law round-trip & rolloff
+    // 6. Native Spatial Voice (PKT_VOICE) + Opus wideband relay & spatial rolloff
     std::atomic<int> hostVoiceRx{0}, bVoiceRx{0};
+    nightlink::VoiceEngine txVoice;
     host.SetVoiceCallback([&](uint8_t pid, const uint8_t* data, size_t len) {
-        if (pid == 1 && len == nightlink::kVoiceFrameBytes) {
-            int16_t s = nightlink::VoiceEngine::MuLawDecode(data[0]);
-            if (std::abs(s - 4096) < 400) hostVoiceRx.fetch_add(1);
-        }
+        if (pid == 1 && len > 2 && data[0] == 0 && data[1] == 0) hostVoiceRx.fetch_add(1);
     });
     guestB.SetVoiceCallback([&](uint8_t pid, const uint8_t* data, size_t len) {
-        if (pid == 1 && len == nightlink::kVoiceFrameBytes) {
-            int16_t s = nightlink::VoiceEngine::MuLawDecode(data[0]);
-            if (std::abs(s - 4096) < 400) bVoiceRx.fetch_add(1);
-        }
+        if (pid == 1 && len > 2 && data[0] == 0 && data[1] == 0) bVoiceRx.fetch_add(1);
     });
-    uint8_t frame[nightlink::kVoiceFrameBytes];
-    uint8_t encoded = nightlink::VoiceEngine::MuLawEncode(4096);
-    std::memset(frame, encoded, sizeof(frame));
-    guestA.SendVoice(frame, sizeof(frame));
+    int16_t sine320[nightlink::kVoiceFrameSamples]{};
+    for (size_t i = 0; i < nightlink::kVoiceFrameSamples; ++i) {
+        sine320[i] = static_cast<int16_t>(8000.0 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 16000.0));
+    }
+    std::vector<uint8_t> opusPkt;
+    if (!txVoice.EncodePcmForTest(sine320, opusPkt) || opusPkt.size() <= 2) {
+        std::fprintf(stderr, "FAIL: Opus encode failed in Test 6\n");
+        return 1;
+    }
+    guestA.SendVoice(opusPkt.data(), opusPkt.size());
     bool voiceOk = WaitFor3(2000, [&]() {
         return hostVoiceRx.load() > 0 && bVoiceRx.load() > 0;
     }, host, guestA, guestB, hMsgs, aMsgs, bMsgs);
@@ -225,7 +226,7 @@ int main(int argc, char** argv) {
                      hostVoiceRx.load(), bVoiceRx.load());
         return 1;
     }
-    std::printf("PASS 6/14: Spatial UDP voice relay & G.711 mu-law fidelity (PKT_VOICE)\n");
+    std::printf("PASS 6/18: Spatial UDP Opus voice relay & rolloff (PKT_VOICE, %zu B)\n", opusPkt.size());
 
     // 7. Milestone 4/5 World & Story Events (npc_hit, heat, device, bd, skip_vote)
     guestA.SendEvent("npc_hit", "0|101|25.0");
@@ -447,8 +448,151 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::printf("PASS 14/14: 8-player simultaneous stress test (Host + 7 clients)\n");
+    std::printf("PASS 14/18: 8-player simultaneous stress test (Host + 7 clients)\n");
 
-    std::printf("ALL 14/14 %s TESTS PASSED\n", mode);
+    // 15. NLK1 v6 AEAD Tamper Rejection (ciphertext & header AAD bit-flips)
+    {
+        uint16_t cPort = useRelay ? port : static_cast<uint16_t>(port + 3);
+        nightlink::NetCore cHost, cGuest;
+        std::vector<std::string> chm, cgm, cbm;
+        if (useRelay) {
+            cHost.HostViaRelay("127.0.0.1", cPort, "SEC77", "SecHost");
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            cGuest.JoinViaRelay("127.0.0.1", cPort, "SEC77", "SecGuest");
+        } else {
+            cHost.Host(cPort, "SecHost");
+            cGuest.Join("127.0.0.1", cPort, "SecGuest");
+        }
+        if (!WaitFor3(3000, [&]() { return HasExact(chm, "J|1|SecGuest") && HasExact(cgm, "J|0|SecHost"); },
+                      cHost, cGuest, cGuest, chm, cgm, cbm)) {
+            std::fprintf(stderr, "FAIL: Security test handshake failed\n");
+            return 1;
+        }
+        // Send an encrypted state packet from Host so Guest captures a genuine wire envelope
+        nightlink::StateData hs{10.0f, 20.0f, 30.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 100.0f};
+        cHost.SendState(hs);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        auto wire = cHost.GetLastTxPacketForTest();
+        if (wire.size() < 40 || wire[4] != static_cast<uint8_t>(nightlink::PacketType::Encrypted)) {
+            std::fprintf(stderr, "FAIL: Captured wire packet is not NLK1 v6 Encrypted (len=%zu, type=%d)\n",
+                         wire.size(), wire.size() > 4 ? wire[4] : -1);
+            return 1;
+        }
+        uint64_t tBefore = cGuest.GetTamperDrops();
+        // Flip ciphertext byte on a fresh counter so it reaches AEAD verification (not replay filter)
+        auto badCt = wire;
+        uint64_t freshCtCounter = 10000ULL;
+        for (int i = 0; i < 8; ++i) badCt[10 + i] = static_cast<uint8_t>((freshCtCounter >> (i * 8)) & 0xFF);
+        badCt.back() ^= 0xFF;
+        cGuest.InjectRawPacketForTest(badCt.data(), badCt.size(), "127.0.0.1", cPort);
+        // Flip AAD header byte (seq/counterLo32) on another fresh counter
+        auto badAad = wire;
+        uint64_t freshAadCounter = 10001ULL;
+        for (int i = 0; i < 8; ++i) badAad[10 + i] = static_cast<uint8_t>((freshAadCounter >> (i * 8)) & 0xFF);
+        badAad[6] ^= 0x01;
+        cGuest.InjectRawPacketForTest(badAad.data(), badAad.size(), "127.0.0.1", cPort);
+        // Also inject forged plaintext State packet (must be rejected in v6!)
+        std::vector<uint8_t> forgedPlain{'N', 'L', 'K', '1', static_cast<uint8_t>(nightlink::PacketType::State), 0, 9, 0, 0, 0, 0, 0};
+        forgedPlain.resize(51, 0);
+        cGuest.InjectRawPacketForTest(forgedPlain.data(), forgedPlain.size(), "127.0.0.1", cPort);
+        if (cGuest.GetTamperDrops() < tBefore + 3) {
+            std::fprintf(stderr, "FAIL: Tamper/plaintext drops insufficient (before=%llu after=%llu)\n",
+                         static_cast<unsigned long long>(tBefore),
+                         static_cast<unsigned long long>(cGuest.GetTamperDrops()));
+            return 1;
+        }
+        std::printf("PASS 15/18: NLK1 v6 AEAD tamper & plaintext rejection (drops=%llu)\n",
+                    static_cast<unsigned long long>(cGuest.GetTamperDrops()));
+
+        // 16. 64-bit Sliding Replay Window Duplicate Rejection
+        uint64_t rBefore = cGuest.GetReplayDrops();
+        // Replay exact captured wire packet (already processed via UDP)
+        cGuest.InjectRawPacketForTest(wire.data(), wire.size(), "127.0.0.1", cPort);
+        if (cGuest.GetReplayDrops() <= rBefore) {
+            std::fprintf(stderr, "FAIL: Replay window did not drop duplicate envelope\n");
+            return 1;
+        }
+        // Unit-test sliding window edge cases directly
+        nightlink::ReplayWindow rw;
+        rw.Accept(100);
+        if (rw.WouldAccept(100) || rw.WouldAccept(36) || !rw.WouldAccept(37) || !rw.WouldAccept(101)) {
+            std::fprintf(stderr, "FAIL: ReplayWindow edge-case check failed\n");
+            return 1;
+        }
+        std::printf("PASS 16/18: 64-bit sliding anti-replay window (drops=%llu)\n",
+                    static_cast<unsigned long long>(cGuest.GetReplayDrops()));
+
+        cGuest.Disconnect();
+        cHost.Disconnect();
+    }
+
+    // 17. 200 ms Peer-Transform Rewind Capsule Hit Validation
+    {
+        nightlink::NetCore rv;
+        nightlink::StateData a{0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 100.0f};
+        nightlink::StateData b{20.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 100.0f};
+        rv.InjectStateSampleForTest(1, 1000, a);
+        rv.InjectStateSampleForTest(1, 1200, b);
+        // At t=1100 (midpoint), peer is at (10, 0, 10)
+        bool hitOk = rv.ValidateHitAtForTest(1, 1100, 10.2f, 0.1f, 11.2f, 0.6f);
+        bool missOk = !rv.ValidateHitAtForTest(1, 1100, 12.0f, 0.0f, 11.2f, 0.6f);
+        bool staleMiss = !rv.ValidateHitAtForTest(1, 1100, 20.0f, 0.0f, 11.2f, 0.6f);
+        if (!hitOk || !missOk || !staleMiss) {
+            std::fprintf(stderr, "FAIL: Rewind hit validation failed (hit=%d miss=%d staleMiss=%d)\n",
+                         hitOk, missOk, staleMiss);
+            return 1;
+        }
+        std::printf("PASS 17/18: 200 ms capsule lag-compensation rewind validation\n");
+    }
+
+    // 18. Opus 16 kHz Wideband Encode/Decode + Simulated 5% Loss PLC
+    {
+        nightlink::VoiceEngine ve;
+        int totalFrames = 40;
+        int dropped = 0;
+        int plcUsed = 0;
+        int decodedOk = 0;
+        for (int f = 0; f < totalFrames; ++f) {
+            int16_t pcm[nightlink::kVoiceFrameSamples]{};
+            for (size_t i = 0; i < nightlink::kVoiceFrameSamples; ++i) {
+                double t = static_cast<double>(f * nightlink::kVoiceFrameSamples + i) / 16000.0;
+                pcm[i] = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.1415926535 * 300.0 * t));
+            }
+            std::vector<uint8_t> pkt;
+            if (!ve.EncodePcmForTest(pcm, pkt)) {
+                std::fprintf(stderr, "FAIL: Opus encode failed at frame %d\n", f);
+                return 1;
+            }
+            // Simulate 5% packet loss (drop frames 10 and 30)
+            if (f == 10 || f == 30) {
+                dropped++;
+                continue;
+            }
+            std::vector<int16_t> out;
+            bool usedPlc = false;
+            if (!ve.DecodePacketForTest(7, pkt.data(), pkt.size(), out, usedPlc) ||
+                out.size() != nightlink::kVoiceFrameSamples) {
+                std::fprintf(stderr, "FAIL: Opus decode failed at frame %d\n", f);
+                return 1;
+            }
+            if (usedPlc) plcUsed++;
+            decodedOk++;
+        }
+        // Also verify standalone PLC synthesis returns valid 320 samples
+        std::vector<int16_t> plcOut;
+        if (!ve.DecodePlcForTest(7, plcOut) || plcOut.size() != nightlink::kVoiceFrameSamples) {
+            std::fprintf(stderr, "FAIL: Opus PLC synthesis failed\n");
+            return 1;
+        }
+        if (decodedOk != totalFrames - dropped || plcUsed < dropped) {
+            std::fprintf(stderr, "FAIL: Opus loss recovery check failed (decoded=%d plc=%d dropped=%d)\n",
+                         decodedOk, plcUsed, dropped);
+            return 1;
+        }
+        std::printf("PASS 18/18: Opus 16 kHz wideband + 5%% loss FEC/PLC (%d/%d frames, %d recovered)\n",
+                    decodedOk, totalFrames, plcUsed);
+    }
+
+    std::printf("ALL 18/18 %s TESTS PASSED\n", mode);
     return 0;
 }

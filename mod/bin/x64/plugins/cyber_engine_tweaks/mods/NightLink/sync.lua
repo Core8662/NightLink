@@ -1,4 +1,4 @@
--- NightLink v0.2 - Peer state registry, vehicles, combat, appearance, and reliable event handler.
+-- NightLink v1.4.0 - Peer state registry, vehicles, combat, appearance, scene tiers, save fingerprints, and reliable event handler.
 
 local M = {}
 
@@ -62,6 +62,7 @@ function M.handleLine(line, ctx, now)
     local localId = ctx and ctx.localId or 0
     local localName = ctx and ctx.localName or "You"
     local peerCount = ctx and ctx.peerCount or 0
+    local pingMs = ctx and ctx.pingMs or 0
 
     if kind == "J" then
         local pid = tonumber(parts[2])
@@ -75,6 +76,7 @@ function M.handleLine(line, ctx, now)
             }
             pushChat(string.format("* %s joined (id %d)", name, pid))
             if appearance then appearance.broadcastNow() end
+            if quests and quests.broadcastFingerprint then quests.broadcastFingerprint() end
         end
     elseif kind == "L" then
         local pid = tonumber(parts[2])
@@ -143,11 +145,32 @@ function M.handleLine(line, ctx, now)
         if evKind == "chat" then
             pushChat(string.format("[%s] %s", name, payload))
         elseif evKind == "weapon" then
+            local bar = string.find(payload, "|", 1, true)
+            local rightRec = bar and string.sub(payload, 1, bar - 1) or payload
+            local leftRec = bar and string.sub(payload, bar + 1) or "none"
+            if rightRec == "" then rightRec = "none" end
+            if leftRec == "" then leftRec = "none" end
             if pid and M.peers[pid] then
-                M.peers[pid].weapon = payload
+                M.peers[pid].weapon = rightRec
             end
             if puppets and pid then
-                puppets.setWeapon(pid, payload)
+                if puppets.setWeapons then
+                    puppets.setWeapons(pid, rightRec, leftRec)
+                else
+                    puppets.setWeapon(pid, rightRec)
+                end
+            end
+        elseif evKind == "hit" then
+            if combat and combat.handleHit then
+                combat.handleHit(pid, payload, localId, puppets, name, pingMs)
+            end
+        elseif evKind == "scene_tier" then
+            if scenes and scenes.handleSceneTier then
+                scenes.handleSceneTier(pid, payload)
+            end
+        elseif evKind == "save_fp" then
+            if quests and quests.handleFingerprint then
+                quests.handleFingerprint(pid, payload, name)
             end
         elseif evKind == "look" then
             if appearance and puppets and pid then

@@ -1,16 +1,68 @@
 use std::collections::HashMap;
 use std::env;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 4] = b"NLK1";
 const PKT_LEAVE: u8 = 3;
 const PKT_ACK: u8 = 8;
 const PKT_RELAY_REG: u8 = 13;
+const PKT_ENCRYPTED: u8 = 15;
 const DEFAULT_PORT: u16 = 27078;
 const MAX_CLIENTS_PER_ROOM: usize = 7;
 const STALE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PACKET: usize = 1500;
+const RATE_LIMIT_PER_SEC: f64 = 300.0;
+const RATE_LIMIT_BURST: f64 = 450.0;
+const MAX_BAD_PASS_PER_WINDOW: u32 = 5;
+const BAD_PASS_WINDOW: Duration = Duration::from_secs(10);
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: RATE_LIMIT_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let dt = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + dt * RATE_LIMIT_PER_SEC).min(RATE_LIMIT_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct BadPassTracker {
+    count: u32,
+    window_start: Instant,
+}
+
+impl BadPassTracker {
+    fn record_failure(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= BAD_PASS_WINDOW {
+            self.count = 0;
+            self.window_start = now;
+        }
+        self.count = self.count.saturating_add(1);
+        self.count <= MAX_BAD_PASS_PER_WINDOW
+    }
+
+    fn is_throttled(&self, now: Instant) -> bool {
+        now.duration_since(self.window_start) < BAD_PASS_WINDOW
+            && self.count >= MAX_BAD_PASS_PER_WINDOW
+    }
+}
 
 struct Room {
     host: Option<(SocketAddr, Instant)>,
@@ -74,6 +126,11 @@ fn build_bad_password_leave() -> Vec<u8> {
     pkt
 }
 
+fn is_valid_encrypted_envelope(buf: &[u8]) -> bool {
+    // NLK1 (4) + type=15 (1) + peerId (1) + counterLo32 (4) + counter64 (8) + mac (16) + minInnerHdr (6)
+    buf.len() >= 40 && &buf[0..4] == MAGIC && buf[4] == PKT_ENCRYPTED
+}
+
 fn parse_pass_hash(buf: &[u8], offset: usize) -> u64 {
     if buf.len() >= offset + 8 {
         u64::from_le_bytes([
@@ -97,10 +154,12 @@ fn main() -> std::io::Result<()> {
     let socket = UdpSocket::bind(&bind_addr)?;
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
-    println!("[nightlink_relay v1.2.0] Listening on UDP {bind_addr} (zero-Steam room relay + PIN auth)");
+    println!("[nightlink_relay v1.4.0] Listening on UDP {bind_addr} (NLK1 v6 opaque forwarder + PIN backoff + rate limiting)");
 
     let mut rooms: HashMap<String, Room> = HashMap::new();
     let mut addr_room: HashMap<SocketAddr, (String, u8)> = HashMap::new();
+    let mut rate_buckets: HashMap<SocketAddr, TokenBucket> = HashMap::new();
+    let mut bad_pass_ips: HashMap<IpAddr, BadPassTracker> = HashMap::new();
     let mut buf = [0u8; MAX_PACKET];
     let mut last_prune = Instant::now();
 
@@ -110,13 +169,22 @@ fn main() -> std::io::Result<()> {
                 if len < 10 || &buf[0..4] != MAGIC {
                     continue;
                 }
+                let now = Instant::now();
+
+                // Per-endpoint token-bucket rate limiter (300 pkt/s, burst 450)
+                let bucket = rate_buckets
+                    .entry(src)
+                    .or_insert_with(|| TokenBucket::new(now));
+                if !bucket.allow(now) {
+                    continue;
+                }
+
                 let pkt_type = buf[4];
                 let peer_id = buf[5];
                 let seq = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
-                let now = Instant::now();
 
                 if pkt_type == PKT_RELAY_REG {
-                    // Payload: role (1B: 1=host, 2=client) | roomLen (1B) | roomCode (UTF-8, max 16B) | [optional passHash (8B LE)]
+                    // Payload: role (1B: 1=host, 2=client) | roomLen (1B) | roomCode (UTF-8, max 16B) | [optional BLAKE2b-64 passHash (8B LE)]
                     if len < 12 {
                         continue;
                     }
@@ -154,7 +222,6 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or(false);
 
                     if role == 1 {
-                        // Prevent overwriting an active host from another endpoint
                         if let Some((existing_host, _)) = room.host {
                             if existing_host != src {
                                 println!("[relay] Room '{room_code}': rejected duplicate HOST from {src}");
@@ -165,16 +232,33 @@ fn main() -> std::io::Result<()> {
                         room.pass_hash = pass_hash;
                         addr_room.insert(src, (room_code.clone(), 1));
                         if is_new {
-                            println!("[relay] Room '{room_code}': HOST registered from {src} (pin={})", if pass_hash != 0 { "set" } else { "none" });
+                            println!(
+                                "[relay] Room '{room_code}': HOST registered from {src} (pin={})",
+                                if pass_hash != 0 { "set" } else { "none" }
+                            );
                         }
                     } else if role == 2 {
+                        if let Some(tracker) = bad_pass_ips.get(&src.ip()) {
+                            if tracker.is_throttled(now) {
+                                continue;
+                            }
+                        }
                         if room.pass_hash != 0 && pass_hash != room.pass_hash {
-                            println!("[relay] Room '{room_code}': rejected CLIENT from {src} (bad password)");
-                            let rej = build_bad_password_leave();
-                            let _ = socket.send_to(&rej, src);
+                            let tracker = bad_pass_ips.entry(src.ip()).or_insert(BadPassTracker {
+                                count: 0,
+                                window_start: now,
+                            });
+                            let should_reply = tracker.record_failure(now);
+                            if should_reply {
+                                println!("[relay] Room '{room_code}': rejected CLIENT from {src} (bad password)");
+                                let rej = build_bad_password_leave();
+                                let _ = socket.send_to(&rej, src);
+                            }
                             continue;
                         }
-                        if !room.clients.contains_key(&src) && room.clients.len() >= MAX_CLIENTS_PER_ROOM {
+                        if !room.clients.contains_key(&src)
+                            && room.clients.len() >= MAX_CLIENTS_PER_ROOM
+                        {
                             println!("[relay] Room '{room_code}': rejected CLIENT from {src} (room full)");
                             continue;
                         }
@@ -190,7 +274,11 @@ fn main() -> std::io::Result<()> {
                     continue;
                 }
 
-                // Forward normal NLK1 traffic within the sender's room
+                // Forward NLK1 v6 traffic opaquely within the sender's room (zero-knowledge relay)
+                if pkt_type == PKT_ENCRYPTED && !is_valid_encrypted_envelope(&buf[..len]) {
+                    continue;
+                }
+
                 let Some((room_code, role)) = addr_room.get(&src).cloned() else {
                     continue;
                 };
@@ -199,7 +287,6 @@ fn main() -> std::io::Result<()> {
                 };
 
                 if role == 1 {
-                    // Host -> all clients in room
                     if let Some((_, ref mut last)) = room.host {
                         *last = now;
                     }
@@ -208,7 +295,6 @@ fn main() -> std::io::Result<()> {
                         let _ = socket.send_to(&buf[..len], client_addr);
                     }
                 } else {
-                    // Client -> host in room
                     if let Some(last) = room.clients.get_mut(&src) {
                         *last = now;
                     }
@@ -244,9 +330,14 @@ fn main() -> std::io::Result<()> {
                     false
                 }
             });
+            rate_buckets.retain(|_, b| now.duration_since(b.last_refill) < STALE_TIMEOUT);
+            bad_pass_ips.retain(|_, t| now.duration_since(t.window_start) < BAD_PASS_WINDOW);
             let removed = before.saturating_sub(rooms.len());
             if removed > 0 {
-                println!("[relay] Pruned {removed} empty room(s); active={}", rooms.len());
+                println!(
+                    "[relay] Pruned {removed} empty room(s); active={}",
+                    rooms.len()
+                );
             }
         }
     }
@@ -280,5 +371,46 @@ mod tests {
         assert_eq!(&pkt[0..4], MAGIC);
         assert_eq!(pkt[4], PKT_LEAVE);
         assert_eq!(&pkt[10..], b"bad_password");
+    }
+
+    #[test]
+    fn test_token_bucket_rate_limit() {
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(start);
+        for _ in 0..(RATE_LIMIT_BURST as usize) {
+            assert!(bucket.allow(start));
+        }
+        assert!(!bucket.allow(start));
+        // After 100 ms, 30 tokens should refill
+        let later = start + Duration::from_millis(100);
+        assert!(bucket.allow(later));
+    }
+
+    #[test]
+    fn test_bad_password_backoff() {
+        let start = Instant::now();
+        let mut tracker = BadPassTracker {
+            count: 0,
+            window_start: start,
+        };
+        for _ in 0..MAX_BAD_PASS_PER_WINDOW {
+            assert!(tracker.record_failure(start));
+        }
+        assert!(tracker.is_throttled(start));
+        assert!(!tracker.record_failure(start));
+        let reset = start + BAD_PASS_WINDOW + Duration::from_millis(1);
+        assert!(!tracker.is_throttled(reset));
+        assert!(tracker.record_failure(reset));
+    }
+
+    #[test]
+    fn test_opaque_encrypted_envelope_check() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0..4].copy_from_slice(MAGIC);
+        pkt[4] = PKT_ENCRYPTED;
+        assert!(is_valid_encrypted_envelope(&pkt));
+        assert!(!is_valid_encrypted_envelope(&pkt[..39]));
+        pkt[4] = PKT_ACK;
+        assert!(!is_valid_encrypted_envelope(&pkt));
     }
 }

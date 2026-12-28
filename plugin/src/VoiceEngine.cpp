@@ -6,6 +6,8 @@
 
 #include "VoiceEngine.hpp"
 
+#include <opus/opus.h>
+
 #include <algorithm>
 #include <cstring>
 
@@ -16,6 +18,8 @@ constexpr size_t kNumInBuffers = 4;
 constexpr size_t kNumOutBuffers = 8;
 constexpr float kMinSpatialDist = 3.0f;
 constexpr float kMaxSpatialDist = 45.0f;
+constexpr opus_int32 kOpusBitrateBps = 20000; // 20 kbps wideband VoIP
+constexpr int kOpusExpectedLossPct = 5;
 } // namespace
 
 uint8_t VoiceEngine::MuLawEncode(int16_t pcm) {
@@ -53,6 +57,55 @@ VoiceEngine::VoiceEngine() = default;
 
 VoiceEngine::~VoiceEngine() {
     SetEnabled(false);
+    std::lock_guard<std::mutex> lock(m_codecMutex);
+    DestroyCodecsLocked();
+}
+
+bool VoiceEngine::EnsureEncoderLocked() {
+    if (m_encoder) return true;
+    int err = OPUS_OK;
+    auto* enc = opus_encoder_create(static_cast<opus_int32>(kVoiceSampleRate), 1,
+                                    OPUS_APPLICATION_VOIP, &err);
+    if (err != OPUS_OK || !enc) return false;
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(kOpusBitrateBps));
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(kOpusExpectedLossPct));
+    m_encoder = enc;
+    m_txSeq = 0;
+    return true;
+}
+
+void* VoiceEngine::EnsureDecoderLocked(uint8_t peerId, PeerDecoder*& outState) {
+    auto& st = m_decoders[peerId];
+    if (!st.dec) {
+        int err = OPUS_OK;
+        auto* dec = opus_decoder_create(static_cast<opus_int32>(kVoiceSampleRate), 1, &err);
+        if (err != OPUS_OK || !dec) {
+            outState = nullptr;
+            return nullptr;
+        }
+        st.dec = dec;
+        st.hasSeq = false;
+        st.lastSeq = 0;
+    }
+    outState = &st;
+    return st.dec;
+}
+
+void VoiceEngine::DestroyCodecsLocked() {
+    if (m_encoder) {
+        opus_encoder_destroy(static_cast<OpusEncoder*>(m_encoder));
+        m_encoder = nullptr;
+    }
+    for (auto& [pid, st] : m_decoders) {
+        if (st.dec) {
+            opus_decoder_destroy(static_cast<OpusDecoder*>(st.dec));
+            st.dec = nullptr;
+        }
+    }
+    m_decoders.clear();
 }
 
 void VoiceEngine::SetCaptureCallback(CaptureCallback cb) {
@@ -84,7 +137,16 @@ bool VoiceEngine::SetEnabled(bool enabled) {
         m_enabled.store(false);
         m_pttActive.store(false);
         CloseDevices();
+        std::lock_guard<std::mutex> lock(m_codecMutex);
+        DestroyCodecsLocked();
         return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_codecMutex);
+        if (!EnsureEncoderLocked()) {
+            m_enabled.store(false);
+            return false;
+        }
     }
     if (!OpenDevices()) {
         m_enabled.store(false);
@@ -173,22 +235,81 @@ void __stdcall VoiceEngine::WaveInCallback(void*, uint32_t uMsg, uintptr_t dwIns
     }
 }
 
+bool VoiceEngine::EncodePcmForTest(const int16_t* pcm320, std::vector<uint8_t>& outPacket) {
+    if (!pcm320) return false;
+    std::lock_guard<std::mutex> lock(m_codecMutex);
+    if (!EnsureEncoderLocked()) return false;
+    uint8_t pkt[kVoiceMaxPacketBytes]{};
+    uint16_t seq = m_txSeq++;
+    pkt[0] = static_cast<uint8_t>(seq & 0xFF);
+    pkt[1] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+    int n = opus_encode(static_cast<OpusEncoder*>(m_encoder),
+                        pcm320, static_cast<int>(kVoiceFrameSamples),
+                        pkt + 2, static_cast<opus_int32>(kVoiceMaxPacketBytes - 2));
+    if (n <= 0) return false;
+    outPacket.assign(pkt, pkt + 2 + n);
+    return true;
+}
+
+bool VoiceEngine::DecodePacketForTest(uint8_t peerId, const uint8_t* pkt, size_t len,
+                                      std::vector<int16_t>& outPcm320, bool& usedPlc) {
+    usedPlc = false;
+    if (!pkt || len <= 2) return false;
+    uint16_t seq = static_cast<uint16_t>(pkt[0]) | (static_cast<uint16_t>(pkt[1]) << 8);
+    std::lock_guard<std::mutex> lock(m_codecMutex);
+    PeerDecoder* st = nullptr;
+    auto* dec = static_cast<OpusDecoder*>(EnsureDecoderLocked(peerId, st));
+    if (!dec || !st) return false;
+
+    outPcm320.assign(kVoiceFrameSamples, 0);
+    if (st->hasSeq) {
+        uint16_t gap = static_cast<uint16_t>(seq - st->lastSeq);
+        if (gap > 1 && gap <= 4) {
+            // Try in-band FEC recovery for the immediately preceding lost frame
+            int fecSamples = opus_decode(dec, pkt + 2, static_cast<opus_int32>(len - 2),
+                                         outPcm320.data(), static_cast<int>(kVoiceFrameSamples), 1);
+            if (fecSamples > 0) usedPlc = true;
+        }
+    }
+    int decoded = opus_decode(dec, pkt + 2, static_cast<opus_int32>(len - 2),
+                              outPcm320.data(), static_cast<int>(kVoiceFrameSamples), 0);
+    st->hasSeq = true;
+    st->lastSeq = seq;
+    if (decoded <= 0) return false;
+    outPcm320.resize(static_cast<size_t>(decoded));
+    return true;
+}
+
+bool VoiceEngine::DecodePlcForTest(uint8_t peerId, std::vector<int16_t>& outPcm320) {
+    std::lock_guard<std::mutex> lock(m_codecMutex);
+    PeerDecoder* st = nullptr;
+    auto* dec = static_cast<OpusDecoder*>(EnsureDecoderLocked(peerId, st));
+    if (!dec) return false;
+    outPcm320.assign(kVoiceFrameSamples, 0);
+    int decoded = opus_decode(dec, nullptr, 0,
+                              outPcm320.data(), static_cast<int>(kVoiceFrameSamples), 0);
+    if (decoded <= 0) return false;
+    outPcm320.resize(static_cast<size_t>(decoded));
+    return true;
+}
+
 void VoiceEngine::OnWaveInBlock(void* hdrPtr) {
     if (!m_enabled.load()) return;
     auto* hdr = static_cast<WAVEHDR*>(hdrPtr);
     if (m_pttActive.load() && hdr->dwBytesRecorded >= 2) {
+        int16_t pcm[kVoiceFrameSamples]{};
         size_t samples = std::min<size_t>(hdr->dwBytesRecorded / 2, kVoiceFrameSamples);
-        const auto* pcm = reinterpret_cast<const int16_t*>(hdr->lpData);
-        uint8_t mulaw[kVoiceFrameBytes];
-        for (size_t i = 0; i < samples; ++i) {
-            mulaw[i] = MuLawEncode(pcm[i]);
+        std::memcpy(pcm, hdr->lpData, samples * sizeof(int16_t));
+
+        std::vector<uint8_t> pkt;
+        if (EncodePcmForTest(pcm, pkt)) {
+            CaptureCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(m_cbMutex);
+                cb = m_onCapture;
+            }
+            if (cb) cb(pkt.data(), pkt.size());
         }
-        CaptureCallback cb;
-        {
-            std::lock_guard<std::mutex> lock(m_cbMutex);
-            cb = m_onCapture;
-        }
-        if (cb) cb(mulaw, samples);
     }
 
     std::lock_guard<std::mutex> lock(m_audioMutex);
@@ -197,8 +318,8 @@ void VoiceEngine::OnWaveInBlock(void* hdrPtr) {
     }
 }
 
-void VoiceEngine::PushRemoteAudio(uint8_t peerId, const uint8_t* mulaw, size_t len) {
-    if (!m_enabled.load() || !mulaw || len == 0) return;
+void VoiceEngine::PushRemoteAudio(uint8_t peerId, const uint8_t* opusPacket, size_t len) {
+    if (!m_enabled.load() || !opusPacket || len <= 2) return;
     float dist = 0.0f;
     {
         std::lock_guard<std::mutex> lock(m_distMutex);
@@ -207,12 +328,51 @@ void VoiceEngine::PushRemoteAudio(uint8_t peerId, const uint8_t* mulaw, size_t l
     }
     float gain = SpatialGain(dist) * m_volume.load();
     if (gain <= 0.005f) return;
-    PlayMixedFrame(mulaw, std::min(len, kVoiceFrameSamples), gain);
+
+    std::vector<int16_t> pcm;
+    std::vector<int16_t> fecPcm;
+    uint16_t seq = static_cast<uint16_t>(opusPacket[0]) | (static_cast<uint16_t>(opusPacket[1]) << 8);
+    {
+        std::lock_guard<std::mutex> lock(m_codecMutex);
+        PeerDecoder* st = nullptr;
+        auto* dec = static_cast<OpusDecoder*>(EnsureDecoderLocked(peerId, st));
+        if (!dec || !st) return;
+
+        if (st->hasSeq) {
+            uint16_t gap = static_cast<uint16_t>(seq - st->lastSeq);
+            if (gap == 2) {
+                fecPcm.assign(kVoiceFrameSamples, 0);
+                int n = opus_decode(dec, opusPacket + 2, static_cast<opus_int32>(len - 2),
+                                    fecPcm.data(), static_cast<int>(kVoiceFrameSamples), 1);
+                if (n <= 0) fecPcm.clear();
+                else fecPcm.resize(static_cast<size_t>(n));
+            } else if (gap > 2 && gap <= 4) {
+                fecPcm.assign(kVoiceFrameSamples, 0);
+                int n = opus_decode(dec, nullptr, 0,
+                                    fecPcm.data(), static_cast<int>(kVoiceFrameSamples), 0);
+                if (n <= 0) fecPcm.clear();
+                else fecPcm.resize(static_cast<size_t>(n));
+            }
+        }
+
+        pcm.assign(kVoiceFrameSamples, 0);
+        int decoded = opus_decode(dec, opusPacket + 2, static_cast<opus_int32>(len - 2),
+                                  pcm.data(), static_cast<int>(kVoiceFrameSamples), 0);
+        st->hasSeq = true;
+        st->lastSeq = seq;
+        if (decoded <= 0) return;
+        pcm.resize(static_cast<size_t>(decoded));
+    }
+
+    if (!fecPcm.empty()) {
+        PlayPcmFrame(fecPcm.data(), fecPcm.size(), gain);
+    }
+    PlayPcmFrame(pcm.data(), pcm.size(), gain);
 }
 
-void VoiceEngine::PlayMixedFrame(const uint8_t* mulaw, size_t len, float gain) {
+void VoiceEngine::PlayPcmFrame(const int16_t* pcm, size_t len, float gain) {
     std::lock_guard<std::mutex> lock(m_audioMutex);
-    if (!m_waveOut || m_outBuffers.empty()) return;
+    if (!m_waveOut || m_outBuffers.empty() || !pcm || len == 0) return;
 
     auto hOut = static_cast<HWAVEOUT>(m_waveOut);
     size_t idx = m_outCursor;
@@ -225,8 +385,9 @@ void VoiceEngine::PlayMixedFrame(const uint8_t* mulaw, size_t len, float gain) {
     }
 
     auto& buf = m_outBuffers[idx];
-    for (size_t i = 0; i < len; ++i) {
-        int32_t s = static_cast<int32_t>(static_cast<float>(MuLawDecode(mulaw[i])) * gain);
+    size_t count = std::min(len, buf.size());
+    for (size_t i = 0; i < count; ++i) {
+        int32_t s = static_cast<int32_t>(static_cast<float>(pcm[i]) * gain);
         if (s > 32767) s = 32767;
         if (s < -32768) s = -32768;
         buf[i] = static_cast<int16_t>(s);
@@ -234,7 +395,7 @@ void VoiceEngine::PlayMixedFrame(const uint8_t* mulaw, size_t len, float gain) {
 
     std::memset(hdr, 0, sizeof(WAVEHDR));
     hdr->lpData = reinterpret_cast<LPSTR>(buf.data());
-    hdr->dwBufferLength = static_cast<DWORD>(len * sizeof(int16_t));
+    hdr->dwBufferLength = static_cast<DWORD>(count * sizeof(int16_t));
     waveOutPrepareHeader(hOut, hdr, sizeof(WAVEHDR));
     waveOutWrite(hOut, hdr, sizeof(WAVEHDR));
 }

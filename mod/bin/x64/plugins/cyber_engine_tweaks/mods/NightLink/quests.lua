@@ -35,7 +35,65 @@ M.watched = {
 M.lastVals = {} -- [factName] = last observed value
 M.pollTimer = 0
 M.POLL_INTERVAL = 1.0
+M.localFingerprint = ""
+M.localTrackedQuest = ""
+M.peerFingerprints = {} -- [peerId] = { fp, tracked }
+M.saveMismatch = nil -- { peerName, localTracked, remoteTracked } or nil
+M.fpBroadcastDone = false
 M.vote = nil    -- { prompt, options = {...}, votes = { [peerId] = idx }, myVote = nil }
+
+-- Read-only DJB2/FNV-style 32-bit hash over watched quest facts + tracked journal quest ID (zero save mutation!)
+local function fnv1aHex(str)
+    local h = 5381
+    for i = 1, #str do
+        local b = string.byte(str, i)
+        h = (h * 33 + b) % 4294967296
+    end
+    return string.format("%08x", h)
+end
+
+function M.computeFingerprint()
+    local parts = {}
+    local tracked = ""
+    if NightLinkBridge and NightLinkBridge.GetTrackedQuestId then
+        local okQ, qid = pcall(function() return NightLinkBridge.GetTrackedQuestId() end)
+        if okQ and type(qid) == "string" then tracked = qid end
+    end
+    table.insert(parts, "t=" .. tracked)
+    for _, factName in ipairs(M.watched) do
+        local ok, val = pcall(function() return NightLinkBridge.GetQuestFact(factName) end)
+        local v = (ok and tonumber(val)) and math.floor(tonumber(val)) or 0
+        table.insert(parts, factName .. "=" .. tostring(v))
+    end
+    local fp = fnv1aHex(table.concat(parts, ";"))
+    M.localFingerprint = fp
+    M.localTrackedQuest = tracked
+    return fp, tracked
+end
+
+function M.broadcastFingerprint()
+    local fp, tracked = M.computeFingerprint()
+    pcall(NightLink_SendEvent, "save_fp", fp .. "|" .. tracked)
+end
+
+function M.handleFingerprint(peerId, payload, peerName)
+    local bar = string.find(payload, "|", 1, true)
+    local rfp = bar and string.sub(payload, 1, bar - 1) or payload
+    local rtracked = bar and string.sub(payload, bar + 1) or ""
+    if peerId ~= nil then
+        M.peerFingerprints[peerId] = { fp = rfp, tracked = rtracked, name = peerName or ("P" .. tostring(peerId)) }
+    end
+    if M.localFingerprint == "" then M.computeFingerprint() end
+    if rfp ~= "" and M.localFingerprint ~= "" and rfp ~= M.localFingerprint then
+        M.saveMismatch = {
+            peerName = peerName or ("Player " .. tostring(peerId)),
+            localTracked = M.localTrackedQuest,
+            remoteTracked = rtracked,
+        }
+    else
+        M.saveMismatch = nil
+    end
+end
 
 function M.isAllowed(factName)
     if type(factName) ~= "string" or factName == "" then return false end
@@ -72,6 +130,10 @@ function M.handleFact(payload, now)
 end
 
 function M.tick(dt, now, isHost, connected)
+    if connected and not M.fpBroadcastDone then
+        M.fpBroadcastDone = true
+        M.broadcastFingerprint()
+    end
     if not (M.enabled and isHost and connected) then return end
     M.pollTimer = M.pollTimer + (dt or 0)
     if M.pollTimer < M.POLL_INTERVAL then return end
@@ -158,6 +220,11 @@ function M.reset()
     M.suppress = {}
     M.lastVals = {}
     M.pollTimer = 0
+    M.localFingerprint = ""
+    M.localTrackedQuest = ""
+    M.peerFingerprints = {}
+    M.saveMismatch = nil
+    M.fpBroadcastDone = false
     M.vote = nil
 end
 

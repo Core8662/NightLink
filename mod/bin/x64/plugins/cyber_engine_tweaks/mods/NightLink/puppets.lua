@@ -178,6 +178,10 @@ local function neutralizePuppetAI(ent, p)
 end
 
 local function setPuppetTransform(ent, x, y, z, yaw)
+    if NightLinkBridge and NightLinkBridge.ApplyEntityTransform then
+        local okB, resB = pcall(function() return NightLinkBridge.ApplyEntityTransform(ent, x, y, z, yaw) end)
+        if okB and resB then return true end
+    end
     return pcall(function()
         local wt = WorldTransform.new()
         wt:SetPosition(Vector4.new(x, y, z, 1))
@@ -562,8 +566,11 @@ local function clearAimLookAt(p, ent)
         end
     end
     p.lookAtRefs = nil
+    p.lastLookTx, p.lastLookTy, p.lastLookTz = nil, nil, nil
+    p.lastLookYaw, p.lastLookPitch = nil, nil
 end
 
+-- Delta-gated LookAt aim updates: only replaces LookAtAddEvent when target moved > 0.35m or angle > 2.5 deg.
 local function updateAimLookAt(p, ent, active, dt)
     if not active then
         clearAimLookAt(p, ent)
@@ -571,9 +578,11 @@ local function updateAimLookAt(p, ent, active, dt)
     end
     p.lookAtTimer = (p.lookAtTimer or 0) + (dt or 0)
     if p.lookAtActive and p.lookAtTimer < 0.05 then return end
-    p.lookAtTimer = 0
-    local yawRad = (p.yaw or 0) * math.pi / 180.0
-    local pitchRad = math.max(-1.2, math.min(1.2, (p.pitch or 0) * math.pi / 180.0))
+
+    local yaw = p.yaw or 0
+    local pitch = p.pitch or 0
+    local yawRad = yaw * math.pi / 180.0
+    local pitchRad = math.max(-1.2, math.min(1.2, pitch * math.pi / 180.0))
     local cp = math.cos(pitchRad)
     local fx = -math.sin(yawRad) * cp
     local fy = math.cos(yawRad) * cp
@@ -581,9 +590,21 @@ local function updateAimLookAt(p, ent, active, dt)
     local tx = (p.x or 0) + fx * 25.0
     local ty = (p.y or 0) + fy * 25.0
     local tz = (p.z or 0) + 1.5 + fz * 25.0
+
+    if p.lookAtActive and p.lastLookTx then
+        local dx, dy, dz = tx - p.lastLookTx, ty - p.lastLookTy, tz - p.lastLookTz
+        local dyaw = math.abs(((yaw - (p.lastLookYaw or yaw) + 540.0) % 360.0) - 180.0)
+        local dpitch = math.abs(pitch - (p.lastLookPitch or pitch))
+        if (dx * dx + dy * dy + dz * dz) < (0.35 * 0.35) and dyaw < 2.5 and dpitch < 2.5 then
+            return
+        end
+    end
+
+    p.lookAtTimer = 0
+    p.lastLookTx, p.lastLookTy, p.lastLookTz = tx, ty, tz
+    p.lastLookYaw, p.lastLookPitch = yaw, pitch
     local target = Vector4.new(tx, ty, tz, 1.0)
     pcall(function()
-        -- Remove previous static look-at requests so LookAtComponent never leaks/stacks
         if p.lookAtRefs then
             for _, ref in ipairs(p.lookAtRefs) do
                 local rm = LookAtRemoveEvent.new()
@@ -922,6 +943,42 @@ function M.setWeapon(peerId, recName)
     if p.weapon == recName then return end
     p.weapon = recName
     p.pendingWeapon = recName
+end
+
+function M.setWeapons(peerId, rightRec, leftRec)
+    M.setWeapon(peerId, rightRec)
+    local p = M.puppets[peerId]
+    if not p then
+        M.pendingMeta[peerId] = M.pendingMeta[peerId] or {}
+        M.pendingMeta[peerId].leftWeapon = leftRec
+        return
+    end
+    if p.leftWeapon == leftRec then return end
+    p.leftWeapon = leftRec
+    local ent = p.id and Game.FindEntityByID(p.id)
+    if not ent then return end
+    if not leftRec or leftRec == "" or leftRec == "none" then
+        pcall(function()
+            local ts = Game.GetTransactionSystem()
+            local slot = TweakDBID.new("AttachmentSlots.WeaponLeft")
+            if ts and not ts:IsSlotEmpty(ent, slot) then
+                ts:RemoveItemFromSlot(ent, slot, true, false, false)
+            end
+        end)
+        return
+    end
+    pcall(function()
+        local ts = Game.GetTransactionSystem()
+        local tdbid = TweakDBID.new(leftRec)
+        local qid = ItemID.CreateQuery(tdbid)
+        if not ts:HasItem(ent, qid) then ts:GiveItemByTDBID(ent, tdbid, 1) end
+        local data = ts:GetItemDataByTDBID(ent, tdbid)
+        if data then
+            local slot = TweakDBID.new("AttachmentSlots.WeaponLeft")
+            if not ts:IsSlotEmpty(ent, slot) then ts:RemoveItemFromSlot(ent, slot, true, false, false) end
+            ts:AddItemToSlot(ent, slot, data:GetID())
+        end
+    end)
 end
 
 function M.despawn(peerId)

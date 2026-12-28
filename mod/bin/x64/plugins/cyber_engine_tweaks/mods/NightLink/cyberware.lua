@@ -87,6 +87,24 @@ function M.tick(dt, connected, peers, puppets, npcs, friendlyFire)
         end
     end
 
+    -- M3 PvP Time-Dilation Override: prevent Sandevistan / Kerenzikov / Scanner from freezing remote players
+    if friendlyFire and NightLinkBridge and NightLinkBridge.EnforcePvpNoDilation then
+        local okD, kind = pcall(function() return NightLinkBridge.EnforcePvpNoDilation(true) end)
+        if okD and type(kind) == "string" and kind ~= "" then
+            -- Grant deterministic local buff feedback (afterimage VFX + brief stamina boost)
+            local pl = Game.GetPlayer()
+            if pl then
+                pcall(function() GameObjectEffectHelper.StartEffectEvent(pl, CName.new("fx_sandevistan_versus_start")) end)
+                pcall(function()
+                    Game.GetStatPoolsSystem():RequestChangingStatPoolValue(pl:GetEntityID(), gamedataStatPoolType.Stamina, 25.0, nil, false, true)
+                end)
+            end
+            if kind == "sandevistan" then
+                pcall(NightLink_SendEvent, "cw", "sandevistan|1")
+            end
+        end
+    end
+
     M.timer = M.timer + (dt or 0)
     if M.timer < M.INTERVAL then return end
     M.timer = 0

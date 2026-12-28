@@ -1,4 +1,4 @@
-// NightLink v1.2.0 - Zero-Steam Direct-IP, Relay & Spatial Voice Co-op (Cyberpunk 2077 2.51).
+// NightLink v1.4.0 - Zero-Steam Direct-IP, Encrypted Relay & Wideband Opus Spatial Voice Co-op (Cyberpunk 2077 2.51).
 // Native functions are implemented in red4ext/plugins/NightLink/NightLink.dll using
 // RED4ext RTTI global functions (no hardcoded game offsets).
 
@@ -44,6 +44,15 @@ public static native func NightLink_VoiceSetPTT(active: Bool) -> Bool
 public static native func NightLink_VoiceSetVolume(vol: Float) -> Bool
 public static native func NightLink_VoiceSetPeerDist(peerId: Int32, dist: Float) -> Bool
 public static native func NightLink_GetInterpState(peerId: Int32, delayMs: Int32) -> String
+public static native func NightLink_GetClockMs() -> Int32
+public static native func NightLink_ValidateHit(
+  targetPeerId: Int32,
+  rewindMs: Int32,
+  hx: Float,
+  hy: Float,
+  hz: Float,
+  maxRadius: Float
+) -> Bool
 
 public class NightLinkDoorQueue extends ScriptableSystem {
   private let pending: array<String>;
@@ -832,6 +841,230 @@ public class NightLinkBridge {
     };
     return true;
   }
+
+  // M2 Hot-loop transform helpers (called directly from thin Lua loops)
+  public static func ApplyEntityTransform(ent: ref<Entity>, x: Float, y: Float, z: Float, yaw: Float) -> Bool {
+    if !IsDefined(ent) { return false; };
+    let wt: WorldTransform;
+    WorldTransform.SetPosition(wt, new Vector4(x, y, z, 1.0));
+    let ea: EulerAngles;
+    ea.Roll = 0.0;
+    ea.Pitch = 0.0;
+    ea.Yaw = yaw;
+    WorldTransform.SetOrientationEuler(wt, ea);
+    ent.SetWorldTransform(wt);
+    return true;
+  }
+
+  public static func ApplyVehicleTransformQuat(
+    ent: ref<Entity>,
+    x: Float, y: Float, z: Float,
+    rx: Float, ry: Float, rz: Float, rw: Float
+  ) -> Bool {
+    if !IsDefined(ent) { return false; };
+    let wt: WorldTransform;
+    WorldTransform.SetPosition(wt, new Vector4(x, y, z, 1.0));
+    let q: Quaternion;
+    q.i = rx;
+    q.j = ry;
+    q.k = rz;
+    q.r = rw;
+    WorldTransform.SetOrientation(wt, q);
+    ent.SetWorldTransform(wt);
+    return true;
+  }
+
+  // M3 Dual weapon-slot reader ("rightRec|leftRec")
+  public static func ReadDualWeapons() -> String {
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+    if !IsDefined(player) { return "|"; };
+    let ts: ref<TransactionSystem> = GameInstance.GetTransactionSystem(player.GetGame());
+    let rightRec: String = "";
+    let leftRec: String = "";
+    let rItem: ref<ItemObject> = ts.GetItemInSlot(player, t"AttachmentSlots.WeaponRight");
+    if IsDefined(rItem) {
+      rightRec = TDBID.ToStringDEBUG(ItemID.GetTDBID(rItem.GetItemID()));
+    };
+    let lItem: ref<ItemObject> = ts.GetItemInSlot(player, t"AttachmentSlots.WeaponLeft");
+    if IsDefined(lItem) {
+      leftRec = TDBID.ToStringDEBUG(ItemID.GetTDBID(lItem.GetItemID()));
+    };
+    return rightRec + "|" + leftRec;
+  }
+
+  // M3 Pop engine-native DamageSystem / DamagePipelineFinalized hit claim
+  public static func PopHitEvent() -> String {
+    let q: ref<NightLinkHitQueue> = NightLinkHitQueue.Get(GetGameInstance());
+    return IsDefined(q) ? q.Pop() : "";
+  }
+
+  // M3 PvP Time-Dilation override: never freeze remote players in PvP lobbies
+  public static func EnforcePvpNoDilation(pvpActive: Bool) -> String {
+    if !pvpActive { return ""; };
+    let game: GameInstance = GetGameInstance();
+    let ts: ref<TimeSystem> = GameInstance.GetTimeSystem(game);
+    if !IsDefined(ts) { return ""; };
+    if ts.IsTimeDilationActive(n"sandevistan") {
+      ts.UnsetTimeDilation(n"sandevistan");
+      return "sandevistan";
+    };
+    if ts.IsTimeDilationActive(n"kerenzikov") {
+      ts.UnsetTimeDilation(n"kerenzikov");
+      return "kerenzikov";
+    };
+    if ts.IsTimeDilationActive(n"focusMode") {
+      ts.UnsetTimeDilation(n"focusMode");
+      return "focusMode";
+    };
+    return "";
+  }
+
+  // M4 Scene Tier reader (Tier 1 free-roam .. Tier 5 full cutscene)
+  public static func GetSceneTier() -> Int32 {
+    let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+    if !IsDefined(player) { return 1; };
+    let bb: ref<IBlackboard> = player.GetPlayerStateMachineBlackboard();
+    if !IsDefined(bb) { return 1; };
+    let tier: Int32 = bb.GetInt(GetAllBlackboardDefs().PlayerStateMachine.SceneTier);
+    if tier < 1 { return 1; };
+    if tier > 5 { return 5; };
+    return tier;
+  }
+
+  // M4 Read-only tracked quest ID for join-time save divergence fingerprint
+  public static func GetTrackedQuestId() -> String {
+    let jm: ref<JournalManager> = GameInstance.GetJournalManager(GetGameInstance());
+    if !IsDefined(jm) { return ""; };
+    let entry: wref<JournalEntry> = jm.GetTrackedEntry();
+    if !IsDefined(entry) { return ""; };
+    return entry.GetId();
+  }
+}
+
+// M3 Engine-native hit claim queue (fed by DamagePipelineFinalized hook)
+public class NightLinkHitQueue extends ScriptableSystem {
+  private let pending: array<String>;
+
+  public static func Get(game: GameInstance) -> ref<NightLinkHitQueue> {
+    return GameInstance.GetScriptableSystemsContainer(game).Get(n"NightLinkHitQueue") as NightLinkHitQueue;
+  }
+
+  public final func Push(ev: String) -> Void {
+    if ArraySize(this.pending) >= 32 {
+      ArrayErase(this.pending, 0);
+    };
+    ArrayPush(this.pending, ev);
+  }
+
+  public final func Pop() -> String {
+    if ArraySize(this.pending) == 0 {
+      return "";
+    };
+    let first: String = this.pending[0];
+    ArrayErase(this.pending, 0);
+    return first;
+  }
+}
+
+// Strip ImmortalTarget from UI damage copies on NightLink puppets/NPC mirrors so vanilla hitmarkers & digits show
+@wrapMethod(DamageSystem)
+public final func ConvertHitDataToDamageInfo(hitEvent: ref<gameHitEvent>) -> array<DamageInfo> {
+  let infos: array<DamageInfo> = wrappedMethod(hitEvent);
+  if !IsDefined(hitEvent) || !IsDefined(hitEvent.target) {
+    return infos;
+  };
+  let des: ref<DynamicEntitySystem> = GameInstance.GetDynamicEntitySystem();
+  let eid: EntityID = hitEvent.target.GetEntityID();
+  if !des.IsTagged(eid, n"nightlink_puppet") && !des.IsTagged(eid, n"nightlink_npc") {
+    return infos;
+  };
+  let i: Int32 = 0;
+  while i < ArraySize(infos) {
+    let data: ref<DamageInfoUserData> = infos[i].userData;
+    if IsDefined(data) {
+      let flags: array<SHitFlag> = data.flags;
+      let j: Int32 = ArraySize(flags) - 1;
+      while j >= 0 {
+        if Equals(flags[j].flag, hitFlag.ImmortalTarget) {
+          ArrayErase(flags, j);
+        };
+        j -= 1;
+      };
+      data.flags = flags;
+    };
+    i += 1;
+  };
+  return infos;
+}
+
+// Engine-native hit capture on NightLink puppets & NPC mirrors (fires even on immortal targets)
+@wrapMethod(NPCPuppet)
+protected func DamagePipelineFinalized(evt: ref<gameHitEvent>) -> Void {
+  wrappedMethod(evt);
+  if !IsDefined(evt) || !IsDefined(evt.attackData) {
+    return;
+  };
+  let player: ref<PlayerPuppet> = NightLinkBridge.Player();
+  if !IsDefined(player) {
+    return;
+  };
+  let inst: wref<GameObject> = evt.attackData.GetInstigator();
+  if !IsDefined(inst) || inst.GetEntityID() != player.GetEntityID() {
+    return;
+  };
+  let des: ref<DynamicEntitySystem> = GameInstance.GetDynamicEntitySystem();
+  let targetId: EntityID = this.GetEntityID();
+  if !des.IsTagged(targetId, n"nightlink_puppet") && !des.IsTagged(targetId, n"nightlink_npc") {
+    return;
+  };
+
+  let isHead: Bool = false;
+  if ArraySize(evt.hitRepresentationResult.hitShapes) > 0 {
+    let shapeData: ref<HitShapeUserDataBase> = DamageSystemHelper.GetHitShapeUserDataBase(evt.hitRepresentationResult.hitShapes[0]);
+    if IsDefined(shapeData) {
+      isHead = HitShapeUserDataBase.IsHitReactionZoneHead(shapeData);
+    };
+  };
+
+  let totalDmg: Float = 0.0;
+  if IsDefined(evt.attackComputed) {
+    let vals: array<Float> = evt.attackComputed.GetAttackValues();
+    let i: Int32 = 0;
+    while i < ArraySize(vals) {
+      if vals[i] > 0.0 {
+        totalDmg += vals[i];
+      };
+      i += 1;
+    };
+  };
+
+  // Scale raw engine damage into bounded PvP % (4%..45%), honoring 1.6x headshot bonus
+  let dmgPct: Float = totalDmg * 0.18;
+  if dmgPct < 4.0 { dmgPct = 4.0; };
+  if dmgPct > 32.0 { dmgPct = 32.0; };
+  if isHead { dmgPct = dmgPct * 1.6; };
+  if dmgPct > 48.0 { dmgPct = 48.0; };
+
+  let hp: Vector4 = evt.hitPosition;
+  let weaponRec: String = "";
+  let weap: wref<WeaponObject> = evt.attackData.GetWeapon();
+  if IsDefined(weap) {
+    weaponRec = TDBID.ToStringDEBUG(ItemID.GetTDBID(weap.GetItemID()));
+  };
+
+  let q: ref<NightLinkHitQueue> = NightLinkHitQueue.Get(this.GetGame());
+  if IsDefined(q) {
+    let hash: Int32 = NightLinkBridge.ShortHash(targetId);
+    q.Push(
+      IntToString(hash) + "|"
+      + FloatToStringPrec(dmgPct, 1) + "|"
+      + (isHead ? "1" : "0") + "|"
+      + FloatToStringPrec(hp.X, 2) + "|"
+      + FloatToStringPrec(hp.Y, 2) + "|"
+      + FloatToStringPrec(hp.Z, 2) + "|"
+      + weaponRec
+    );
+  };
 }
 
 public class NightLinkPropQueue extends ScriptableSystem {
